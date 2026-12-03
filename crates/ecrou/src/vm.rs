@@ -228,7 +228,7 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
         .map(|(_, gs)| gs.clone())
         .collect::<Vec<_>>();
     // The shell the image ships, probed in the image: with no
-    // extracted tree, detection is a debugfs stat, not a file check.
+    // extracted tree, detection is a lookup in the image, not a file check.
     let shell = crate::image::detect_shell(&image).map_err(Error::Other)?;
     let payload = payload_command(options, shell);
     let env = compose_env(shell, options, &hostname);
@@ -236,7 +236,7 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     // The guest init is generated for every run: it is the exit-code
     // contract (it writes the control file), the share mounter, and the
     // hostname applier. It lands inside the image, at the fixed path
-    // the init blob execs, through debugfs.
+    // the init blob execs, through the image's ext4 driver.
     let init_path = state.join("ecrou-init");
     let capture = options.capture.as_ref().map(|_| guest::GuestCapture {
         stdout: guest::CAPTURE_STDOUT.to_string(),
@@ -362,7 +362,7 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     )?;
 
     // The control file lives inside the image now; the arbitration
-    // read is a debugfs cat after the machine has exited.
+    // read is a file read from the image after the machine has exited.
     let read_exit = {
         let image = image.clone();
         move || crate::image::read_file(&image, guest::EXIT_FILE).ok()

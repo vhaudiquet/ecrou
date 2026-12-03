@@ -3,8 +3,8 @@
 //! boots. A run copies the cached image into a scratch directory,
 //! provisions its init into the copy, and throws it all away on exit.
 
-//! The image is the deliverable: mke2fs builds it straight from the
-//! tarball, so the ownership the archive records is the ownership the
+//! The image is the deliverable: the builder writes it straight from
+//! the tarball, so the ownership the archive records is the ownership the
 //! guest sees - guest root on a real filesystem can then change it at
 //! will, which a virtiofs share owned by the host user never allowed.
 //!
@@ -395,8 +395,8 @@ impl PreparedRootfs {
 
     /// Per-run surgery on the image copy: the generated init at its
     /// fixed guest path, the host resolver over whatever the image
-    /// shipped, a stale control file removed. debugfs does it; nothing
-    /// mounts.
+    /// shipped, a stale control file removed. The in-process ext4 driver
+    /// does it; nothing mounts.
     pub(crate) fn provision(&self, unlinks: &[&str], files: &[(&Path, &str, u32)]) -> Result<()> {
         crate::image::provision(&self.image(), unlinks, files).map_err(Error::Other)
     }
@@ -406,11 +406,6 @@ impl PreparedRootfs {
 mod tests {
     use super::*;
     use crate::progress::NoProgress;
-
-    fn have_e2fsprogs() -> bool {
-        crate::utils::find_tool("mkfs.ext4").is_some()
-            && crate::utils::find_tool("debugfs").is_some()
-    }
 
     #[test]
     fn pull_rejects_local_archives() {
@@ -422,10 +417,6 @@ mod tests {
 
     #[test]
     fn pull_on_a_cached_entry_reports_no_download() {
-        if !have_e2fsprogs() {
-            eprintln!("SKIP: no e2fsprogs");
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let cache = RootfsCache::new(dir.path().to_path_buf());
         let pinned = crate::distro::parse_image_ref(
@@ -444,6 +435,8 @@ mod tests {
         header.set_size(0);
         header.set_entry_type(tar::EntryType::Directory);
         header.set_mode(0o755);
+        header.set_uid(0);
+        header.set_gid(0);
         tar.append_data(&mut header, "etc", std::io::empty())
             .unwrap();
         tar.into_inner().unwrap().finish().unwrap();
@@ -580,10 +573,6 @@ mod tests {
 
     #[test]
     fn a_local_archive_prepares_without_touching_the_cache() {
-        if !have_e2fsprogs() {
-            eprintln!("SKIP: no e2fsprogs");
-            return;
-        }
         // A rootfs tree, packed next to itself as ./rootfs.tar.gz, the
         // way a caller names a local archive.
         let work = tempfile::tempdir().unwrap();
@@ -607,14 +596,10 @@ mod tests {
         // tree itself: the marker is read back out of the image.
         let image = rootfs.dir().join("rootfs.img");
         assert!(image.exists());
-        let debugfs = crate::utils::find_tool("debugfs").unwrap();
-        let out = std::process::Command::new(debugfs)
-            .arg("-R")
-            .arg("cat /etc-marker")
-            .arg(&image)
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "local\n");
+        assert_eq!(
+            crate::image::read_file(&image, "/etc-marker").unwrap(),
+            "local"
+        );
         // Nothing was downloaded or stashed: the file is the source.
         assert!(cache_dir.path().read_dir().unwrap().next().is_none());
     }

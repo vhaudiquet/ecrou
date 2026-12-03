@@ -1,12 +1,12 @@
 //! Tar machinery for the image build: a decoder that infers
 //! compression from the file name and then the magic bytes, and the
 //! OCI layer-bundle merger that turns ecrou's `layers.manifest`
-//! bundle into one plain tar. mke2fs consumes both.
+//! bundle into one plain tar. The image builder consumes both.
 //!
 //! The extraction-to-disk path this module once carried is gone: runs
 //! boot an image built straight from the tarball (see
 //! [`crate::image`]), and a plain copy never preserved the archive's
-//! owners the way mke2fs does.
+//! owners the way the builder does.
 
 use std::fs::File;
 use std::io::{BufReader, Read};
