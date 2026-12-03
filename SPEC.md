@@ -108,22 +108,24 @@ port (60417) in the guest, where the init's helper listens. The
 guest-originated direction is closed by the engine (EACCES), so the
 channel is host to guest only.
 
-An EXEC channel carries one EXEC frame: argv, cwd, env,
-and a timeout. While the command runs, STDIN frames carry raw input for
-its standard input; a clean socket EOF or an empty STDIN frame closes
-that pipe. The command's
-stdout and stderr return as frames tagged with the channel id, followed
-by its exit code on that channel. Several
-channels run at once; a connection dropped before the exit frame kills
-the process group that channel started. A PTY_OPEN channel runs the
-command on a pseudo-terminal: output returns as PTY_DATA, input still
-uses STDIN, PTY_RESIZE changes the window size, and EXIT carries the
-code. It has no timeout, and a control hangup closes the master, which
-hangs up the foreground group. A PORT_OPEN channel carries a u16
-port; the helper connects to it on loopback, answers PORT_OK, and then
-relays raw bytes in both directions until EOF, with no further framing.
-The machine's own status is not
-the command's: channels come and go while the helper keeps waiting. No
+An EXEC channel carries one EXEC frame: argv, cwd, env, and a timeout.
+While the command runs, STDIN frames carry raw input for its standard
+input; a clean socket EOF or an empty STDIN frame closes that pipe. The
+command's stdout and stderr return as frames tagged with the channel
+id, followed by its exit code on that channel. Several channels run at
+once; a connection dropped before the exit frame kills the process
+group that channel started.
+
+A PTY_OPEN channel runs the command on a pseudo-terminal: output
+returns as PTY_DATA, input still uses STDIN, PTY_RESIZE changes the
+window size, and EXIT carries the code. It has no timeout, and a
+control hangup closes the master, which hangs up the foreground group.
+A PORT_OPEN channel carries a u16 port; the helper connects to it on
+loopback, answers PORT_OK, and then relays raw bytes in both directions
+until EOF, with no further framing.
+
+The machine's own status is not the command's: channels come and go
+while the helper keeps waiting. No
 registry, name, or state file exists - the parent spawned the process,
 so it knows the path, and the machine dies with the process. The helper
 is provisioned into the image beside the init (a static Linux binary,
