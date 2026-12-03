@@ -39,6 +39,7 @@ fn main() {
         .args(["-O2", "-static", "-s", "-o"])
         .arg(&helper)
         .arg(&source)
+        .arg("-lutil")
         .status()
         .unwrap_or_else(|err| panic!("cannot run {compiler} for the guest control helper: {err}"));
     if !status.success() {
