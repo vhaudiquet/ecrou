@@ -21,6 +21,10 @@
 //! connects to that loopback TCP port, answers [`FrameKind::PortOk`],
 //! and then both directions relay bytes until EOF.
 //!
+//! The helper keeps at most 64 worker processes. A connection beyond
+//! that gets one [`FrameKind::Error`] frame and is closed without being
+//! served.
+//!
 //! Every integer is big-endian. A frame is:
 //!
 //! ```text

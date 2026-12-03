@@ -62,6 +62,7 @@
 #define MAX_DATA (32u * 1024u)
 #define MAX_ARGS 4096u
 #define MAX_BUFFERED (1024u * 1024u)
+#define MAX_CHANNELS 64
 
 struct exec_request {
     char **argv;
@@ -1201,6 +1202,27 @@ static void run_channel(int fd, uint8_t kind, uint32_t channel,
     }
 }
 
+static int live_workers = 0;
+
+/* Workers are direct children; a finished one frees its slot here so
+ * the cap bounds live channels rather than channels ever opened. */
+static void reap_workers(void) {
+    for (;;) {
+        int status = 0;
+        pid_t worker = waitpid(-1, &status, WNOHANG);
+        if (worker > 0) {
+            if (live_workers > 0) {
+                live_workers--;
+            }
+            continue;
+        }
+        if (worker < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s VSOCK_PORT\n", argv[0]);
@@ -1214,9 +1236,6 @@ int main(int argc, char **argv) {
     }
 
     signal(SIGPIPE, SIG_IGN);
-    /* Channels are worker processes; the accept loop never waits for
-     * them, and an ignored SIGCHLD reaps them as they end. */
-    signal(SIGCHLD, SIG_IGN);
 
     int listener = socket(AF_VSOCK, SOCK_STREAM, 0);
     if (listener < 0) {
@@ -1246,6 +1265,12 @@ int main(int argc, char **argv) {
             perror("ecrou-control: accept");
             return 126;
         }
+        reap_workers();
+        if (live_workers >= MAX_CHANNELS) {
+            error_only(channel_fd, 0, "too many live control channels");
+            close(channel_fd);
+            continue;
+        }
         pid_t worker = fork();
         if (worker == 0) {
             close(listener);
@@ -1267,6 +1292,7 @@ int main(int argc, char **argv) {
             close(channel_fd);
             continue;
         }
+        live_workers++;
         close(channel_fd);
     }
 }

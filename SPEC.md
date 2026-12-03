@@ -126,7 +126,9 @@ the command's: channels come and go while the helper keeps waiting. No
 registry, name, or state file exists - the parent spawned the process,
 so it knows the path, and the machine dies with the process. The helper
 is provisioned into the image beside the init (a static Linux binary,
-no image-side dependency), not started as a host service. Control mode
+no image-side dependency), not started as a host service. It keeps at
+most 64 live workers; a connection past the cap gets ERROR and closes.
+Control mode
 is Linux-only: the helper is compiled natively at build time, and a
 macOS host has no Linux cross toolchain, so the run refuses rather than
 provisioning an unexecutable file.
