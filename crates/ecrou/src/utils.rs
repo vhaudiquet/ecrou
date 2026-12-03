@@ -171,18 +171,19 @@ pub const BREW_PREFIXES: &[&str] = &["/opt/homebrew", "/usr/local"];
 #[cfg(not(target_os = "macos"))]
 pub const BREW_PREFIXES: &[&str] = &[];
 
-/// The keg-only formulae the run's external tools come from, in the
-/// order they should be preferred. e2fsprogs is keg-only in Homebrew
-/// (its sbin never reaches PATH), and the tap ships its own variant
-/// built with libarchive, which outranks the core bottle.
+/// The keg-only formulae the tool lookup falls back to. e2fsprogs is
+/// keg-only in Homebrew (its sbin never reaches PATH); the image
+/// tests use it as the filesystem oracle.
 #[cfg(target_os = "macos")]
-const BREW_TOOL_FORMULAE: &[&str] = &["e2fsprogs-libarchive", "e2fsprogs"];
+const BREW_TOOL_FORMULAE: &[&str] = &["e2fsprogs"];
 #[cfg(not(target_os = "macos"))]
 const BREW_TOOL_FORMULAE: &[&str] = &[];
 
-/// Locate an external tool the run shells out to: PATH first, then
-/// the Homebrew keg directories. Returns the path, so callers spawn a
-/// deterministic binary instead of a whatever-came-first `Command`.
+/// Locate an external tool: PATH first, then the Homebrew keg
+/// directories. Returns the path, so callers spawn a deterministic
+/// binary instead of a whatever-came-first `Command`. The ext4 tests
+/// use it for the e2fsprogs oracle; the run itself shells out to
+/// nothing but `cp`.
 pub fn find_tool(name: &str) -> Option<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
@@ -216,20 +217,48 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The brew kegs whose dylibs are loaded by bare soname at runtime:
-/// libkrunfw (loaded by libkrun) and libarchive (loaded by a
-/// libarchive-capable mke2fs). dyld's fallback search never reaches
-/// the brew prefix, so these directories have to land in
-/// DYLD_FALLBACK_LIBRARY_PATH before any of those loads happen.
+/// The engine directories that sit beside the executable, in the
+/// order a bundled install puts them: a tarball unpacks bin/ecrou
+/// with lib/ecrou next to it, the snap runs bin/ecrou with lib/, and
+/// a flat install keeps lib/ beside the binary. The paths are not
+/// resolved here; callers check existence, and dlopen takes the
+/// ../ segments as they are. current_exe is canonicalized first: on
+/// macOS it reports the symlink a brew link or ~/.local/bin put on
+/// PATH, not the keg or tree behind it.
+pub fn exe_lib_dirs() -> Vec<PathBuf> {
+    let exe = match std::env::current_exe() {
+        Ok(path) => std::fs::canonicalize(&path).unwrap_or(path),
+        Err(_) => return Vec::new(),
+    };
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    ["../lib/ecrou", "../lib", "lib"]
+        .into_iter()
+        .map(|rel| dir.join(rel))
+        .collect()
+}
+
+/// The brew keg whose dylib is loaded by bare soname at runtime:
+/// libkrunfw, which libkrun dlopens when the machine starts. dyld's
+/// fallback search never reaches the brew prefix, so the directory
+/// has to land in DYLD_FALLBACK_LIBRARY_PATH before that load happens.
 #[cfg(target_os = "macos")]
-const DYLD_KEGS: &[&str] = &["libkrunfw", "libarchive"];
+const DYLD_KEGS: &[&str] = &["libkrunfw"];
 #[cfg(not(target_os = "macos"))]
 const DYLD_KEGS: &[&str] = &[];
 
 /// Directories the bare-soname dlopens can be satisfied from, joined
 /// for DYLD_FALLBACK_LIBRARY_PATH, or None when none of them exists.
+/// The engine beside the executable comes first: a bundled install
+/// must not depend on what the brew kegs happen to hold.
 pub fn dyld_fallback_dirs() -> Option<String> {
     let mut dirs = Vec::new();
+    for dir in exe_lib_dirs() {
+        if dir.is_dir() {
+            dirs.push(dir.into_os_string());
+        }
+    }
     for prefix in BREW_PREFIXES {
         for keg in DYLD_KEGS {
             let dir = Path::new(prefix).join("opt").join(keg).join("lib");

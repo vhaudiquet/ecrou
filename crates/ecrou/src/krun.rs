@@ -40,11 +40,17 @@ or point DYLD_LIBRARY_PATH at the directory holding it";
 const LOAD_REMEDIATION: &str = "install libkrun, or point LD_LIBRARY_PATH \
 at the directory holding it (a snap stages it next to the binary)";
 
-/// The paths dlopen is tried against, in order. A bare soname relies
-/// on the loader's own search (LD_LIBRARY_PATH on Linux; on macOS it
-/// never reaches the Homebrew prefix, so the keg paths are named).
+/// The paths dlopen is tried against, in order: the engine bundled
+/// beside the executable first (a tarball or a keg keeps libkrun in
+/// <exedir>/../lib/ecrou), then the bare soname for the loader's own
+/// search (a snap stages it), then the brew kegs, which dyld's search
+/// never reaches.
 fn load_candidates() -> Vec<std::path::PathBuf> {
-    let mut candidates = vec![std::path::PathBuf::from(SONAME)];
+    let mut candidates = Vec::new();
+    for dir in crate::utils::exe_lib_dirs() {
+        candidates.push(dir.join(SONAME));
+    }
+    candidates.push(std::path::PathBuf::from(SONAME));
     for prefix in crate::utils::BREW_PREFIXES {
         candidates.push(
             std::path::Path::new(prefix)
@@ -576,12 +582,20 @@ mod tests {
     }
 
     #[test]
-    fn load_candidates_start_with_the_bare_soname() {
-        assert_eq!(load_candidates()[0], std::path::PathBuf::from(SONAME));
+    fn load_candidates_put_the_bundle_before_the_bare_soname() {
+        let candidates = load_candidates();
+        let dirs = crate::utils::exe_lib_dirs();
+        // The engine beside the executable comes first, then the bare
+        // soname and the kegs; the bundled paths are listed even when
+        // absent, so dlopen's trial order is the same on every host.
+        for (index, dir) in dirs.iter().enumerate() {
+            assert_eq!(candidates[index], dir.join(SONAME));
+        }
+        assert!(candidates.contains(&std::path::PathBuf::from(SONAME)));
         // The brew keg paths exist only as candidates: dlopen tries
         // them in order and they are listed even when absent.
         if cfg!(target_os = "macos") {
-            assert!(load_candidates().len() > 1);
+            assert!(candidates.len() > dirs.len() + 1);
         }
     }
 
