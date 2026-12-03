@@ -108,9 +108,10 @@ port (60417) in the guest, where the init's helper listens. The
 guest-originated direction is closed by the engine (EACCES), so the
 channel is host to guest only.
 
-Each connection is one channel carrying one EXEC frame: argv, cwd, env,
+An EXEC channel carries one EXEC frame: argv, cwd, env,
 and a timeout. While the command runs, STDIN frames carry raw input for
-its standard input; a clean socket EOF closes that pipe. The command's
+its standard input; a clean socket EOF or an empty STDIN frame closes
+that pipe. The command's
 stdout and stderr return as frames tagged with the channel id, followed
 by its exit code on that channel. Several
 channels run at once; a connection dropped before the exit frame kills

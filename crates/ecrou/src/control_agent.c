@@ -631,8 +631,8 @@ static void run_exec(int fd, uint32_t channel, const unsigned char *payload,
     int out_fd = out_pipe[0];
     int err_fd = err_pipe[0];
     int stdin_open = 1;
+    int stdin_eof = 0;
     int control_open = 1;
-    int control_eof = 0;
     int timed_out = 0;
     int dropped = 0;
     int status = 0;
@@ -710,11 +710,11 @@ static void run_exec(int fd, uint32_t channel, const unsigned char *payload,
         }
 
         if (control_open &&
-            (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)) != 0) {
+            (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP | POLLNVAL)) != 0) {
             for (;;) {
                 int state = frame_reader_read(&reader, fd);
                 if (state == 0) {
-                    control_eof = 1;
+                    stdin_eof = 1;
                     control_open = 0;
                     break;
                 }
@@ -726,9 +726,14 @@ static void run_exec(int fd, uint32_t channel, const unsigned char *payload,
                     break;
                 }
                 if (reader.kind == FRAME_STDIN) {
-                    if (reader.payload_len > MAX_DATA ||
-                        byte_buffer_append(&stdin_buf, reader.payload,
-                                           reader.payload_len) != 0) {
+                    if (reader.payload_len == 0) {
+                        /* An empty STDIN frame is the transport-friendly
+                         * EOF; a half-closed bridge may drop the rest
+                         * of the channel before the exit frame. */
+                        stdin_eof = 1;
+                    } else if (reader.payload_len > MAX_DATA ||
+                               byte_buffer_append(&stdin_buf, reader.payload,
+                                                  reader.payload_len) != 0) {
                         frame_reader_reset(&reader);
                         dropped = 1;
                         break;
@@ -753,12 +758,12 @@ static void run_exec(int fd, uint32_t channel, const unsigned char *payload,
                 stdin_open = 0;
             }
         }
-        if (control_eof && stdin_open && stdin_buf.off == stdin_buf.len) {
+        if (stdin_eof && stdin_open && stdin_buf.off == stdin_buf.len) {
             close_fd(&in_fd);
             stdin_open = 0;
         }
 
-        if (out_fd >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        if (out_fd >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
             unsigned char buf[MAX_OUTPUT];
             ssize_t n = read(out_fd, buf, sizeof(buf));
             if (n > 0) {
@@ -771,7 +776,7 @@ static void run_exec(int fd, uint32_t channel, const unsigned char *payload,
                 close_fd(&out_fd);
             }
         }
-        if (err_fd >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        if (err_fd >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
             unsigned char buf[MAX_OUTPUT];
             ssize_t n = read(err_fd, buf, sizeof(buf));
             if (n > 0) {
@@ -951,7 +956,7 @@ static void run_pty(int fd, uint32_t channel, const unsigned char *payload,
         }
 
         if (control_open &&
-            (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)) != 0) {
+            (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP | POLLNVAL)) != 0) {
             for (;;) {
                 int state = frame_reader_read(&reader, fd);
                 if (state == 0) {
@@ -1000,7 +1005,7 @@ static void run_pty(int fd, uint32_t channel, const unsigned char *payload,
                 break;
             }
         }
-        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
             unsigned char buf[MAX_OUTPUT];
             ssize_t n = read(master, buf, sizeof(buf));
             if (n > 0) {
@@ -1136,7 +1141,7 @@ static void run_port(int fd, uint32_t channel, const unsigned char *payload,
                 break;
             }
         }
-        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)) {
+        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP | POLLNVAL)) {
             unsigned char buf[MAX_OUTPUT];
             ssize_t n = read(fd, buf, sizeof(buf));
             if (n > 0) {
@@ -1155,7 +1160,7 @@ static void run_port(int fd, uint32_t channel, const unsigned char *payload,
                 break;
             }
         }
-        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)) {
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP | POLLNVAL)) {
             unsigned char buf[MAX_OUTPUT];
             ssize_t n = read(remote, buf, sizeof(buf));
             if (n > 0) {

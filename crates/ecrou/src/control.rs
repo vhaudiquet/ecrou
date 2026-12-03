@@ -8,8 +8,8 @@
 //! [`FrameKind::Stderr`], an optional [`FrameKind::Error`], and finally
 //! one [`FrameKind::Exit`] frame tagged with that channel id. While the
 //! command runs, [`FrameKind::Stdin`] frames feed its standard input; a
-//! clean socket EOF closes that input. A connection whose output can no
-//! longer be written kills the command.
+//! clean socket EOF or an empty STDIN frame closes that input. A
+//! connection whose output can no longer be written kills the command.
 //!
 //! A PTY_OPEN frame starts a command on a pseudo-terminal instead: its
 //! output returns as [`FrameKind::PtyData`], input still arrives as
@@ -73,7 +73,7 @@ pub const HEADER_LEN: usize = 9;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FrameKind {
-    /// Host to guest: one exec request. The only frame the guest accepts.
+    /// Host to guest: one exec request.
     Exec = 1,
     /// Guest to host: a chunk of the command's standard output.
     Stdout = 2,
@@ -81,9 +81,11 @@ pub enum FrameKind {
     Stderr = 3,
     /// Guest to host: the command's exit code, as a big-endian `i32`.
     Exit = 4,
-    /// Guest to host: diagnostic text; an EXIT frame still follows.
+    /// Guest to host: diagnostic text. EXEC and PTY setup failures send
+    /// an EXIT frame after it; a failed port connect does not.
     Error = 5,
-    /// Host to guest: raw standard input. One frame per 32 KiB chunk.
+    /// Host to guest: raw standard input. One frame per 32 KiB chunk; an
+    /// empty payload closes the input.
     Stdin = 6,
     /// Host to guest: start a command on a pseudo-terminal.
     PtyOpen = 7,
@@ -660,6 +662,8 @@ mod tests {
         frame.write_to(&mut bytes).unwrap();
         assert_eq!(Frame::read_from(&mut bytes.as_slice()).unwrap(), frame);
 
+        let empty = Frame::stdin(7, b"").unwrap();
+        assert!(empty.payload.is_empty());
         let too_big = Frame::stdin(7, &vec![0u8; MAX_DATA + 1]).unwrap_err();
         assert!(too_big.to_string().contains("cap"), "{too_big}");
         assert!(Frame::stdin(7, &vec![0u8; MAX_DATA]).is_ok());
