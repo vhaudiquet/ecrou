@@ -177,7 +177,7 @@ impl Frame {
     }
 
     /// A PORT_OPEN frame asking the helper to connect `channel` to a
-    /// loopback TCP port inside the guest.
+    /// loopback TCP port from inside the guest.
     pub fn port_open(channel: u32, port: u16) -> Self {
         Frame::new(FrameKind::PortOpen, channel, port.to_be_bytes().to_vec())
     }
