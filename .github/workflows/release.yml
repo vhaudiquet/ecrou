@@ -109,7 +109,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential cmake perl
+          sudo apt-get install -y -qq build-essential cmake perl patchelf
           # libkrunfw: the kernel bundle, pinned by digest like the snap.
           curl -fsSL -o /tmp/libkrunfw5.deb \
             "https://archive.ubuntu.com/ubuntu/pool/universe/libk/libkrunfw/libkrunfw5_${LIBKRUNFW_VERSION}_${{ matrix.deb }}.deb"
@@ -124,8 +124,6 @@ jobs:
           RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN" \
             cargo build --release --manifest-path /tmp/libkrun/Cargo.toml \
               -p libkrun --features net,blk
-          readelf -d /tmp/libkrun/target/release/libkrun.so \
-            | grep -Eq '(RUNPATH|RPATH).*\$ORIGIN'
 
       - name: Build the CLI
         run: cargo build --release -p ecrou-cli
@@ -141,6 +139,15 @@ jobs:
           # versioned spelling buys nothing: nothing links the library.
           install -m755 /tmp/libkrun/target/release/libkrun.so \
             "dist/$root/lib/ecrou/libkrun.so.1"
+          # The runpath is a property of the file that ships, not of the
+          # build that produced it: an engine staged from anywhere else
+          # (a local T6 build, a hand-made prefix) has none, and the
+          # boot then dies in krun_start_enter looking for libkrunfw.
+          # Patchelf here, assert here, and the smoke test below boots
+          # the result with no environment set.
+          patchelf --set-rpath '$ORIGIN' "dist/$root/lib/ecrou/libkrun.so.1"
+          readelf -d "dist/$root/lib/ecrou/libkrun.so.1" \
+            | grep -Eq '(RUNPATH|RPATH).*\$ORIGIN'
           fw="$(find /tmp/libkrunfw -type f -name 'libkrunfw.so.5*' | head -n 1)"
           test -n "$fw"
           install -m755 "$fw" "dist/$root/lib/ecrou/libkrunfw.so.5"
