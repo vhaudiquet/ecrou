@@ -26,25 +26,37 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// The engine's dlopen of libkrunfw and mke2fs's dlopen of libarchive
-/// both name bare sonames, and dyld reads DYLD_FALLBACK_LIBRARY_PATH
-/// only once, at process startup — a setenv afterwards is invisible to
-/// it. When the variable is unset and the brew kegs exist, re-exec:
-/// exec restarts dyld, which reads the variable fresh. Library
-/// consumers instead set the variable themselves before their process
-/// starts (SPEC.md, macOS).
+/// libkrun dlopens libkrunfw by bare soname, and dyld reads
+/// DYLD_FALLBACK_LIBRARY_PATH only once, at process startup, so a
+/// setenv afterwards is invisible to it. Put the engine directories
+/// beside the executable first (the bundled tarball keeps them in
+/// lib/ecrou), then any value the caller already had, and re-exec
+/// once: exec restarts dyld, which reads the variable fresh.
+/// ECROU_DYLD_REEXEC marks the child so a second pass cannot loop.
+/// Library consumers instead set the variable themselves before their
+/// process starts (SPEC.md, macOS).
 #[cfg(target_os = "macos")]
 fn reexec_with_dyld_fallback() {
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt};
 
-    if std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH").is_some() {
+    if std::env::var_os("ECROU_DYLD_REEXEC").is_some() {
         return;
     }
     let dirs = match ecrou::utils::dyld_fallback_dirs() {
         Some(dirs) => dirs,
         None => return,
     };
-    std::env::set_var("DYLD_FALLBACK_LIBRARY_PATH", &dirs);
+    let mut all: Vec<std::ffi::OsString> = std::env::split_paths(std::ffi::OsStr::new(&dirs))
+        .map(|dir| dir.into_os_string())
+        .collect();
+    if let Some(current) = std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH") {
+        all.extend(std::env::split_paths(&current).map(|dir| dir.into_os_string()));
+    }
+    match std::env::join_paths(all) {
+        Ok(joined) => std::env::set_var("DYLD_FALLBACK_LIBRARY_PATH", joined),
+        Err(_) => return,
+    }
+    std::env::set_var("ECROU_DYLD_REEXEC", "1");
     let program = match std::env::current_exe() {
         Ok(path) => path,
         Err(_) => return,
@@ -71,10 +83,8 @@ fn reexec_with_dyld_fallback() {
             Err(_) => return,
         }
     }
-    // Safety: execv replaces this process with itself, same program;
-    // on failure the process keeps running exactly as before.
-    // execv takes a C array of pointers into the strings, NUL-ended;
-    // the CStrings stay alive in `strings` across the call.
+    // execv takes a NUL-terminated C array of pointers; the CStrings
+    // stay alive in `argv` across the call.
     let mut pointers: Vec<*const libc::c_char> = argv.iter().map(|s| s.as_ptr().cast()).collect();
     pointers.push(std::ptr::null());
     // Safety: execv replaces this process with itself, same program;
@@ -232,31 +242,6 @@ fn cmd_probe() -> std::process::ExitCode {
             ok = false;
             println!("not loadable\n  {:#}", err);
         }
-    }
-
-    print!("e2fsprogs:    ");
-    let mut tools_ok = true;
-    for tool in ["mkfs.ext4", "debugfs"] {
-        match ecrou::utils::find_tool(tool) {
-            Some(path) => match std::process::Command::new(path).arg("-V").output() {
-                Ok(_) => {}
-                Err(err) => {
-                    ok = false;
-                    tools_ok = false;
-                    println!("{tool} not runnable ({err}); the rootfs image cannot be built");
-                    break;
-                }
-            },
-            None => {
-                ok = false;
-                tools_ok = false;
-                println!("missing {tool}; install e2fsprogs, the rootfs image cannot be built");
-                break;
-            }
-        }
-    }
-    if tools_ok {
-        println!("ok");
     }
 
     print!("cache:        ");
