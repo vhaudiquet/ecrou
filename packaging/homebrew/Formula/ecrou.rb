@@ -1,7 +1,7 @@
 # The formula lives in the repo and ships through the
-# vhaudiquet/homebrew-ecrou tap; it needs the same tap libkrun's
-# krunkit comes from, because the engine is dlopen'd from those kegs
-# at runtime.
+# vhaudiquet/homebrew-ecrou tap. The release tarball carries the engine
+# (libkrun and libkrunfw) in lib/ecrou, so the formula needs no tap
+# dependency and no e2fsprogs: the image builder is in the binary.
 class Ecrou < Formula
   desc "a small microVM runtime based on libkrun"
   homepage "https://github.com/vhaudiquet/ecrou"
@@ -11,18 +11,16 @@ class Ecrou < Formula
 
   # libkrun's Hypervisor.framework backend is arm64-only upstream.
   depends_on arch: :arm64
-  depends_on "libkrun/homebrew-krun/libkrun"
-  depends_on "e2fsprogs"
-  # A libarchive-capable mke2fs populates ext4 images from tarballs in
-  # one pass; without it the build falls back to a per-file tree walk.
-  depends_on "libarchive"
 
   def install
     # CI signed the binary with the hypervisor entitlement (a hard
     # requirement on current macOS, the same one krunkit's formula
     # signs for); a rebuild here would strip the signature, so the
     # release tarball's binary is poured as-is.
-    bin.install "ecrou"
+    bin.install "bin/ecrou"
+    # The binary looks for the engine next to itself: bin/../lib/ecrou.
+    (lib/"ecrou").install Dir["lib/ecrou/*"]
+    doc.install Dir["share/doc/ecrou/*"]
   end
 
   def caveats
