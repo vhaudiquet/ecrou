@@ -56,10 +56,11 @@ jobs:
       - name: Trust the krun tap
         run: brew trust --tap libkrun/krun
 
-      # The engine is dlopen'd from the brew kegs at runtime; e2fsprogs
-      # supplies mke2fs and libarchive its tar path.
-      - name: Install the engine and the image tooling
-        run: brew install libkrun/homebrew-krun/libkrun e2fsprogs libarchive
+      # The engine is dlopen'd from the brew kegs at runtime. e2fsprogs
+      # is not a runtime dependency; it is the oracle the image tests
+      # compare against when it is present.
+      - name: Install the engine and the oracle
+        run: brew install libkrun/homebrew-krun/libkrun e2fsprogs
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -82,14 +83,13 @@ jobs:
       # without nested virtualization), so nothing boots here — the
       # boot e2e lives on Linux (the snap e2e) and on real Macs. The
       # probe must still behave: the engine loads from the krun tap,
-      # the tools are found, and the HVF absence is reported as that.
+      # and the HVF absence is reported as that.
       - name: Probe
         run: |
           set -euo pipefail
           out="$(./target/release/ecrou probe || true)"
           printf '%s\n' "$out"
           grep -q "libkrun:      ok" <<<"$out"
-          grep -q "e2fsprogs:    ok" <<<"$out"
           grep -q "no Hypervisor.framework support" <<<"$out"
 
   t6:
@@ -102,13 +102,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install strace and the image tooling
+      - name: Install strace
         run: |
           sudo apt-get update -qq
-          # mke2fs populates from a tarball through a runtime dlopen of
-          # libarchive; the runner has e2fsprogs but not the lib.
-          sudo apt-get install -y -qq strace libarchive13t64 \
-            || sudo apt-get install -y -qq strace libarchive13
+          # The image builder is in the binary; e2fsprogs on the runner
+          # is only the oracle the tests compare against.
+          sudo apt-get install -y -qq strace
 
       # The runner exposes nested KVM; the runner user needs rw on the
       # device node for the probe to pass.
@@ -126,7 +125,7 @@ jobs:
             https://archive.ubuntu.com/ubuntu/pool/universe/libk/libkrunfw/libkrunfw5_5.5.0+ds-1_amd64.deb
           echo "924cd545080aaf5da66740d12a51b7a5cbd9a5c0b502d21cbef9bc82bf1c8b6b  /tmp/libkrunfw5.deb" | sha256sum -c
           dpkg -x /tmp/libkrunfw5.deb /tmp/libkrunfw
-          git clone --depth 1 --branch v1.19.7 https://github.com/containers/libkrun /tmp/libkrun
+          git clone --depth 1 --branch v1.19.8 https://github.com/containers/libkrun /tmp/libkrun
           cargo build --release --manifest-path /tmp/libkrun/Cargo.toml -p libkrun --features net,blk
           mkdir /tmp/engine
           cp /tmp/libkrun/target/release/libkrun.so /tmp/engine/libkrun.so.1
@@ -196,12 +195,11 @@ jobs:
           test -n "$guest" && test "$guest" != "$host"
 
       # T8's second half: a real package install end to end — apt
-      # through the TSI proxy, mkfs and debugfs through the snap's
-      # staged e2fsprogs, the payload's exit code back through the
-      # control file. The ln driver's known throughput limit makes
-      # this the long pole; how long it takes is the standing
-      # re-measurement the Networking section calls for on every
-      # engine update.
+      # through the TSI proxy, the image builder in the binary, the
+      # payload's exit code back through the control file. The ln
+      # driver's known throughput limit makes this the long pole; how
+      # long it takes is the standing re-measurement the Networking
+      # section calls for on every engine update.
       - name: apt update && install fastfetch
         run: |
           set -euo pipefail

@@ -10,6 +10,12 @@ permissions:
 concurrency:
   group: release-${{ github.ref }}
 
+# The engine the tarballs bundle: the same libkrun the snap and CI build,
+# and the libkrunfw .deb the snap pins by digest.
+env:
+  LIBKRUN_TAG: v1.19.8
+  LIBKRUNFW_VERSION: 5.5.0+ds-1
+
 jobs:
   gate:
     runs-on: ubuntu-latest
@@ -62,9 +68,116 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ steps.build.outputs.snap }}
 
+  # The Linux distribution is a self-contained tarball: bin/ecrou plus
+  # lib/ecrou with the engine, so `tar -C ~/.local -xzf` is the whole
+  # install. Built on 24.04 rather than 26.04 so the glibc floor is
+  # 2.39: the snap already covers core26, and the tarball is the path
+  # for everyone else.
+  build-linux:
+    name: linux tarball (${{ matrix.arch }})
+    needs: gate
+    if: needs.gate.outputs.release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+            deb: amd64
+            # The same pool .deb and digest the snap stages.
+            digest: 924cd545080aaf5da66740d12a51b7a5cbd9a5c0b502d21cbef9bc82bf1c8b6b
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            deb: arm64
+            digest: 9570e82feac79fd41a6a9674cc02a9b2f09948ac30ad480d05fc73a957843e56
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Stamp the tag version into the manifests
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          sed -i "s/^version = \".*\"/version = \"$v\"/" Cargo.toml
+          grep -H '^version' Cargo.toml
+
+      - name: Build the engine
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake perl
+          # libkrunfw: the kernel bundle, pinned by digest like the snap.
+          curl -fsSL -o /tmp/libkrunfw5.deb \
+            "https://archive.ubuntu.com/ubuntu/pool/universe/libk/libkrunfw/libkrunfw5_${LIBKRUNFW_VERSION}_${{ matrix.deb }}.deb"
+          echo "${{ matrix.digest }}  /tmp/libkrunfw5.deb" | sha256sum -c
+          dpkg -x /tmp/libkrunfw5.deb /tmp/libkrunfw
+          # libkrun: the same tag the snap builds, net and blk only.
+          git clone -q --depth 1 --branch "$LIBKRUN_TAG" \
+            https://github.com/containers/libkrun /tmp/libkrun
+          # $ORIGIN: libkrun dlopens libkrunfw.so.5 by bare soname, and
+          # the bundle keeps them side by side, so the engine has to
+          # look next to itself. Nothing sets LD_LIBRARY_PATH.
+          RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN" \
+            cargo build --release --manifest-path /tmp/libkrun/Cargo.toml \
+              -p libkrun --features net,blk
+          readelf -d /tmp/libkrun/target/release/libkrun.so \
+            | grep -Eq '(RUNPATH|RPATH).*\$ORIGIN'
+
+      - name: Build the CLI
+        run: cargo build --release -p ecrou-cli
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          v="${GITHUB_REF_NAME#v}"
+          root="ecrou-v$v-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$root/bin" "dist/$root/lib/ecrou" "dist/$root/share/doc/ecrou"
+          install -m755 target/release/ecrou "dist/$root/bin/ecrou"
+          # The names are the bare sonames the dlopens ask for. The
+          # versioned spelling buys nothing: nothing links the library.
+          install -m755 /tmp/libkrun/target/release/libkrun.so \
+            "dist/$root/lib/ecrou/libkrun.so.1"
+          fw="$(find /tmp/libkrunfw -type f -name 'libkrunfw.so.5*' | head -n 1)"
+          test -n "$fw"
+          install -m755 "$fw" "dist/$root/lib/ecrou/libkrunfw.so.5"
+          install -m644 LICENSE "dist/$root/share/doc/ecrou/LICENSE"
+          install -m644 /tmp/libkrun/LICENSE "dist/$root/share/doc/ecrou/LICENSE.libkrun"
+          install -m644 /tmp/libkrunfw/usr/share/doc/libkrunfw5/copyright \
+            "dist/$root/share/doc/ecrou/copyright.libkrunfw"
+          tar -czf "dist/$root.tar.gz" -C dist "$root"
+          (cd dist && sha256sum "$root.tar.gz" > "$root.tar.gz.sha256")
+
+      # The only check that proves the bundle works: no LD_LIBRARY_PATH,
+      # no system libkrun, just the extracted tree. The boot exercises
+      # libkrun's own libkrunfw load, which probe alone would not.
+      - name: "Smoke: the extracted tarball boots a guest"
+        run: |
+          set -euo pipefail
+          root="$(ls -d dist/ecrou-v*-linux-${{ matrix.arch }})"
+          if [[ ! -c /dev/kvm ]]; then
+            echo "::notice::no /dev/kvm here; skipping the boot smoke"
+            exit 0
+          fi
+          sudo chmod 666 /dev/kvm
+          timeout 600 env -u LD_LIBRARY_PATH "$root/bin/ecrou" run \
+            --quiet alpine -- uname -r
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ecrou-linux-${{ matrix.arch }}
+          # The tarball and its sidecar only: dist/ also holds the
+          # unpacked tree the smoke test booted.
+          path: dist/*.tar.gz*
+
   # The macos distribution is a signed tarball, not a store release:
   # brew taps install from it, and the entitlement signature rides in
-  # the artifact.
+  # the artifact. The engine is built here (net,blk, no GPU) rather than
+  # taken from the tap bottle, whose GPU feature links libepoxy and
+  # virglrenderer and would drag them into the tarball.
   build-macos:
     needs: gate
     if: needs.gate.outputs.release == 'true'
@@ -86,20 +199,56 @@ jobs:
       - name: Build the CLI
         run: cargo build --release -p ecrou-cli
 
-      - name: Sign the binary with the hypervisor entitlement
-        run: codesign --force --sign - --entitlements packaging/homebrew/ecrou.entitlements target/release/ecrou
+      - name: Build the engine
+        run: |
+          set -euo pipefail
+          # Homebrew refuses formulae from third-party taps until the
+          # tap is trusted, and libkrunfw comes from that tap.
+          brew trust --tap libkrun/krun
+          brew install lld xz libkrun/homebrew-krun/libkrunfw
+          git clone -q --depth 1 --branch "$LIBKRUN_TAG" \
+            https://github.com/containers/libkrun /tmp/libkrun
+          # make cross-compiles the guest init blob for aarch64-linux
+          # with clang + lld (keg-only, hence the PATH entry) and
+          # downloads the Debian sysroot it links against.
+          export PATH="$(brew --prefix lld)/bin:$PATH"
+          make -C /tmp/libkrun BLK=1 NET=1
 
       - name: Package
         run: |
+          set -euo pipefail
           v="${GITHUB_REF_NAME#v}"
-          tar -czf "ecrou-v$v-darwin-arm64.tar.gz" -C target/release ecrou
-          shasum -a 256 "ecrou-v$v-darwin-arm64.tar.gz" > "ecrou-v$v-darwin-arm64.tar.gz.sha256"
-          mkdir dist && mv ecrou-v$v-darwin-* dist/
+          root="ecrou-v$v-darwin-arm64"
+          mkdir -p "dist/$root/bin" "dist/$root/lib/ecrou" "dist/$root/share/doc/ecrou"
+          # The binary must keep the hypervisor entitlement: a rebuild
+          # after packaging strips it, so it is signed here, in place.
+          cp target/release/ecrou "dist/$root/bin/ecrou"
+          codesign --force --sign - \
+            --entitlements packaging/homebrew/ecrou.entitlements \
+            "dist/$root/bin/ecrou"
+          dylib="$(find /tmp/libkrun/target/release -maxdepth 1 -type f \
+            -name 'libkrun.*.dylib' -print -quit)"
+          test -f "$dylib"
+          cp "$dylib" "dist/$root/lib/ecrou/libkrun.1.dylib"
+          cp -L "$(brew --prefix libkrunfw)/lib/libkrunfw.5.dylib" \
+            "dist/$root/lib/ecrou/libkrunfw.5.dylib"
+          install -m644 LICENSE "dist/$root/share/doc/ecrou/LICENSE"
+          curl -fsSL "https://raw.githubusercontent.com/containers/libkrun/$LIBKRUN_TAG/LICENSE" \
+            -o "dist/$root/share/doc/ecrou/LICENSE.libkrun"
+          fwver="$(brew info --json=v2 libkrunfw | jq -r '.formulae[0].versions.stable')"
+          curl -fsSL "https://raw.githubusercontent.com/containers/libkrunfw/v$fwver/LICENSE-GPL-2.0-only" \
+            -o "dist/$root/share/doc/ecrou/LICENSE.libkrunfw-GPL-2.0"
+          curl -fsSL "https://raw.githubusercontent.com/containers/libkrunfw/v$fwver/LICENSE-LGPL-2.1-only" \
+            -o "dist/$root/share/doc/ecrou/LICENSE.libkrunfw-LGPL-2.1"
+          tar -czf "dist/$root.tar.gz" -C dist "$root"
+          (cd dist && shasum -a 256 "$root.tar.gz" > "$root.tar.gz.sha256")
 
       - uses: actions/upload-artifact@v4
         with:
           name: ecrou-darwin-arm64
-          path: dist/*
+          # The tarball and its sidecar only: dist/ also holds the
+          # unpacked tree.
+          path: dist/*.tar.gz*
 
   # The tap repo (vhaudiquet/homebrew-ecrou) is a publish target, not
   # the source of truth: the formula is maintained in packaging/ and
@@ -110,25 +259,28 @@ jobs:
   # The Homebrew formula pours this tarball, so it has to be attached
   # to the release before the tap update runs.
   publish-release:
-    needs: build-macos
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
+      # Every arch's tarball, its sidecar and the darwin signature.
       - uses: actions/download-artifact@v4
         with:
-          name: ecrou-darwin-arm64
+          pattern: ecrou-*
           path: dist
+          merge-multiple: true
 
-      - name: Create the release and upload the tarball
+      - name: Create the release and upload the tarballs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           v="${GITHUB_REF_NAME#v}"
+          (cd dist && sha256sum ecrou-*.tar.gz > checksums.txt)
           gh release create "v$v" --title "ecrou $v" --generate-notes || true
           gh release upload "v$v" dist/* --clobber
 
