@@ -36,9 +36,13 @@ $ ecrou run --control /run/user/$(id -u)/ecrou.sock alpine
 
 Each connection is a channel: send an EXEC frame (argv, cwd, env,
 timeout), read stdout and stderr frames tagged with the channel id,
-then the command's exit frame. The machine stays up between channels.
-(Control channels are Linux-only: the guest helper is a static Linux
-binary the build compiles.)
+then the command's exit frame. STDIN frames feed the command; an empty
+one closes its input. A PTY_OPEN channel runs the command on a
+pseudo-terminal, with PTY_DATA output and PTY_RESIZE. A PORT_OPEN
+channel connects a loopback TCP port and then relays raw bytes in both
+directions. At most 64 channels run at once. The machine stays up
+between channels. (Control channels are Linux-only: the guest helper is
+a static Linux binary the build compiles.)
 
 ## Embed ecrou into your project
 
