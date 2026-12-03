@@ -1,6 +1,6 @@
 //! Download plumbing shared by both image sources: the digest hasher,
-//! the shared HTTP client, distro checksum files, and plain file
-//! transfers into the cache.
+//! the shared HTTP client, the digest sidecar, and plain file transfers
+//! into the cache.
 
 use crate::progress::{Progress, Unit};
 use anyhow::{anyhow, Context};
@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::distro::{Distro, ImageSource};
+use crate::distro::ImageSource;
 use crate::Result;
 
 /// One HTTP client shape for the crate: a connect window, plus an
@@ -108,7 +108,12 @@ pub fn download_image(
 ) -> Result<()> {
     match source {
         ImageSource::DirectTarball { distro, version } => {
-            let url = crate::distro::resolve_distro_url(distro, version.as_deref(), arch)?;
+            // The distro resolves the reference to a file and to the
+            // digest it publishes for that same file, so verification
+            // never races the name the index settles on.
+            let artifact =
+                crate::distro::resolve_distro_artifact(distro, version.as_deref(), arch)?;
+            let url = &artifact.url;
             log::debug!("Resolved URL: {}", url);
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return Err(anyhow!("Unsupported URL scheme: {}", url).into());
@@ -121,22 +126,7 @@ pub fn download_image(
                 )
                 .into());
             }
-            // Verify the tarball against the checksum the distro publishes
-            // next to it.  A fetch failure (missing artifact, network error)
-            // degrades to an unverified download with a warning rather than
-            // hard-failing, mirroring the digest freshness check in rootfs.
-            let expected = match fetch_published_checksum(distro, &url) {
-                Ok(expected) => Some(expected),
-                Err(e) => {
-                    log::warn!(
-                        "could not fetch published checksum ({}); \
-                         proceeding without verification",
-                        e
-                    );
-                    None
-                }
-            };
-            download_file(&url, dest, progress, expected.as_deref())?;
+            download_file(url, dest, progress, artifact.sha256.as_deref())?;
             Ok(())
         }
         ImageSource::OciImage {
@@ -166,52 +156,6 @@ pub fn download_image(
         )
         .into()),
     }
-}
-
-/// Fetch the sha256 the distro publishes for the tarball at `tarball_url`.
-fn fetch_published_checksum(distro: &Distro, tarball_url: &str) -> anyhow::Result<String> {
-    let Some(checksum_url) = crate::distro::checksum_artifact_url(distro, tarball_url) else {
-        return Err(anyhow!("no checksum artifact for {}", tarball_url));
-    };
-
-    let client = http_client(Some(Duration::from_secs(30)))?;
-    let response = client
-        .get(&checksum_url)
-        .send()
-        .with_context(|| format!("Failed to fetch checksum artifact {}", checksum_url))?;
-
-    if !response.status().is_success() {
-        return Err(anyhow!(
-            "checksum artifact {} returned HTTP {}",
-            checksum_url,
-            response.status()
-        ));
-    }
-
-    let text = response.text()?;
-    let filename = tarball_url.rsplit('/').next().unwrap_or("");
-    expected_digest_from_checksums(&text, filename).ok_or_else(|| {
-        anyhow!(
-            "checksum artifact {} does not list {}",
-            checksum_url,
-            filename
-        )
-    })
-}
-
-/// Extract the digest for `filename` from a sha256sum-style checksum file
-/// (lines of `<hex>  <name>` or `<hex> *<name>`).
-fn expected_digest_from_checksums(text: &str, filename: &str) -> Option<String> {
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(digest), Some(name)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        if name.trim_start_matches('*') == filename {
-            return Some(digest.to_lowercase());
-        }
-    }
-    None
 }
 
 fn download_file(
@@ -276,6 +220,15 @@ fn download_file(
             .context("Failed to move partial download to final destination")?;
         log::debug!("Download complete: {}", dest.display());
 
+        // Record what the file was verified against: a pull re-reads
+        // this to tell whether the distro has since republished the
+        // reference under a new file (an Ubuntu series moves to a new
+        // point release). Best effort — a missing sidecar only costs the
+        // next pull a re-download.
+        if let Some(expected) = expected {
+            let _ = std::fs::write(digest_sidecar(dest), expected);
+        }
+
         Ok(())
     })();
 
@@ -294,7 +247,6 @@ fn download_file(
 
 #[cfg(test)]
 mod tests {
-    use super::expected_digest_from_checksums;
     use super::DownloadHasher;
 
     // sha256("abc") and sha512("abc") — standard test vectors
@@ -337,35 +289,5 @@ mod tests {
         let h = hasher_with(b"abc");
         assert!(h.verify(None).is_ok());
         assert!(h.verify(Some("md5:0123456789abcdef")).is_ok());
-    }
-
-    #[test]
-    fn checksum_parsing_bsd_style() {
-        // Alpine's per-file .sha256: "<hex>  <filename>"
-        let text = format!("{}  alpine-minirootfs-3.23.0-x86_64.tar.gz\n", SHA256_ABC);
-        assert_eq!(
-            expected_digest_from_checksums(&text, "alpine-minirootfs-3.23.0-x86_64.tar.gz"),
-            Some(SHA256_ABC.to_string())
-        );
-    }
-
-    #[test]
-    fn checksum_parsing_binary_marker() {
-        // Ubuntu's SHA256SUMS: "<hex> *<filename>" (binary-mode marker)
-        let text = format!("{} *noble-base-amd64.tar.gz\n", SHA256_ABC);
-        assert_eq!(
-            expected_digest_from_checksums(&text, "noble-base-amd64.tar.gz"),
-            Some(SHA256_ABC.to_string())
-        );
-    }
-
-    #[test]
-    fn checksum_parsing_missing_and_malformed() {
-        let text = format!("{} *other-file.tar.gz\nnot-a-checksum-line\n", SHA256_ABC);
-        assert_eq!(
-            expected_digest_from_checksums(&text, "noble-base-amd64.tar.gz"),
-            None
-        );
-        assert_eq!(expected_digest_from_checksums("", "x"), None);
     }
 }

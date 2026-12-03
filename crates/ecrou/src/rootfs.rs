@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context};
 
-use crate::cache::{oci_freshness_changed, EntryLock, RootfsCache};
+use crate::cache::{entry_moved, EntryLock, RootfsCache};
 use crate::distro::{
     map_arch, offline_resolved_version, parse_image_ref, resolve_distro_version, Distro,
     ImageSource,
@@ -51,8 +51,9 @@ pub struct Pulled {
 }
 
 /// Resolution with the cache in the loop. A reference that names one
-/// entry exactly — an Ubuntu YY.MM number or known codename, a full
-/// Alpine X.Y.Z — resolves offline on every path. A floating
+/// entry exactly — an Ubuntu YY.MM series or point release, an Ubuntu
+/// codename the cache's meta-release copy lists, a full Alpine X.Y.Z —
+/// resolves offline on every path. A floating
 /// reference ("latest", "lts", "edge", an Alpine "X.Y" series) needs
 /// the network or the cache to answer: `pull` and `--no-cache`
 /// resolve upstream, because freshness is the point, while
@@ -70,7 +71,7 @@ fn resolve_for_request(
         return Ok(parsed); // OCI references and local files never resolve aliases
     };
 
-    if let Some(resolved) = offline_resolved_version(&distro, version.as_deref()) {
+    if let Some(resolved) = offline_resolved_version(&distro, version.as_deref(), cache_dir) {
         return Ok(ImageSource::DirectTarball {
             distro,
             version: Some(resolved),
@@ -79,12 +80,12 @@ fn resolve_for_request(
 
     // Floating reference: `pull` and `--no-cache` ask upstream.
     if recheck || req.no_cache {
-        return resolve_distro_version(&distro, version.as_deref(), &arch).map(|resolved| {
-            ImageSource::DirectTarball {
+        return resolve_distro_version(&distro, version.as_deref(), &arch, cache_dir).map(
+            |resolved| ImageSource::DirectTarball {
                 distro,
                 version: Some(resolved),
-            }
-        });
+            },
+        );
     }
 
     // The boot path consults the cache first: no network on a hit.
@@ -102,7 +103,7 @@ fn resolve_for_request(
 
     // Nothing cached: resolution has to answer, and a network error
     // is then the honest failure — there is nothing local to boot.
-    resolve_distro_version(&distro, version.as_deref(), &arch)
+    resolve_distro_version(&distro, version.as_deref(), &arch, cache_dir)
         .map(|resolved| ImageSource::DirectTarball {
             distro,
             version: Some(resolved),
@@ -176,9 +177,10 @@ impl RootfsCache {
     /// This is the boot path, not the freshness path: a present entry
     /// is trusted as-is and neither a registry nor a distro CDN is
     /// contacted. A reference that names one entry exactly — an Ubuntu
-    /// YY.MM, a known codename, a full Alpine X.Y.Z — resolves
-    /// offline; a floating alias ("latest", "lts", "edge", an Alpine
-    /// "X.Y" series) boots the newest cached entry for the distro.
+    /// YY.MM series or point release, a codename the cache's
+    /// meta-release copy lists, a full Alpine X.Y.Z — resolves offline;
+    /// a floating alias ("latest", "lts", "edge", an Alpine "X.Y"
+    /// series) boots the newest cached entry for the distro.
     /// The refresh decision belongs to [`RootfsCache::pull`]. A cold
     /// cache pulls by default, because there is nothing to boot
     /// otherwise.
@@ -204,8 +206,9 @@ impl RootfsCache {
     }
 
     /// Fetch or refresh the cache entry without booting it: resolve
-    /// the reference, re-check unpinned OCI tags against the
-    /// registry digest, re-resolve floating distro aliases, and
+    /// the reference, re-check unpinned OCI tags against the registry
+    /// digest and distro references against the digest the distro
+    /// publishes today, re-resolve floating distro aliases, and
     /// download only when the entry is absent or has moved.  The
     /// explicit freshness operation — `prepare` (and so `run`) boots
     /// the local entry untouched.
@@ -291,13 +294,13 @@ impl RootfsCache {
 
         let cache_path = self.tarball_path(&source, &arch);
 
-        let oci_digest_changed = if recheck {
-            oci_freshness_changed(&source, &cache_path)
+        let moved_upstream = if recheck {
+            entry_moved(&source, &cache_path, &arch)
         } else {
             false
         };
 
-        let needs_download = req.no_cache || !cache_path.exists() || oci_digest_changed;
+        let needs_download = req.no_cache || !cache_path.exists() || moved_upstream;
         let mut downloaded = false;
         if needs_download {
             std::fs::create_dir_all(&self.dir).with_context(|| {
@@ -316,7 +319,7 @@ impl RootfsCache {
                 // competing run may have filled or refreshed the entry
                 // while we waited.
                 let stale = !cache_path.exists()
-                    || (oci_digest_changed && oci_freshness_changed(&source, &cache_path));
+                    || (moved_upstream && entry_moved(&source, &cache_path, &arch));
                 if stale {
                     download_image(&source, &cache_path, &arch, progress)?;
                     downloaded = true;

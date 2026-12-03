@@ -271,24 +271,37 @@ stop:
 - Direct distro tarballs are checked against the checksum the distro
   publishes next to them. When the checksum artifact cannot be fetched
   the download proceeds unverified with a warning instead of
-  hard-failing. That is a deliberate trade, not an oversight.
+  hard-failing. That is a deliberate trade, not an oversight. Where the
+  distro also publishes the file's *name*, the name and the checksum
+  come from the same index: ubuntu-base names each tarball after its
+  point release (`ubuntu-base-24.04.5-base-…`), and its `SHA256SUMS` is
+  the only place that says which point releases exist, so a missing
+  index is an error — there is no file name to guess at.
 - The cache trusts its own entries, and `run` never contacts a
   registry or a distro CDN on a cache hit: a present entry is booted
   as-is, the way `docker run` uses the local image. A reference that
-  names one entry exactly — an Ubuntu YY.MM, a known codename, a full
-  Alpine X.Y.Z — resolves offline; a floating alias (`latest`, `lts`,
-  `edge`, an Alpine `X.Y` series) boots the newest cached entry for
-  the distro, matching the series or the edge flavor it floats in,
-  and needs the network only on a miss. The freshness operation is
-  `pull` (the CLI command and the library's `RootfsCache::pull`):
-  it re-checks every unpinned OCI tag against the registry digest and
-  re-resolves floating distro aliases, downloading only what moved —
-  `docker pull` semantics. Digest pins and numbered distro tarballs
-  are immutable to both; on a network error `pull` keeps the cached
-  image with a warning. `--no-cache` is the force-redownload escape
-  hatch, and it resolves upstream like a pull. The trade: a stale
-  `:latest` or a stale alias boots until someone pulls, exactly as in
-  docker.
+  names one entry exactly — an Ubuntu YY.MM series or point release, a
+  full Alpine X.Y.Z — resolves offline. So does an Ubuntu codename,
+  through the `meta-release` codename ↔ series list the cache keeps; an
+  unknown codename or a floating alias (`latest`, `lts`, `edge`, an
+  Alpine `X.Y` series) boots the newest cached entry for the distro,
+  matching the series or the edge flavor it floats in, and needs the
+  network only on a miss. No codename, release or point release is
+  compiled into the binary: the list of what exists is the publisher's,
+  fetched and cached, so a release newer than the build resolves the
+  day Ubuntu announces it. A missing index is a slow path, not a wrong
+  answer.
+- The freshness operation is `pull` (the CLI command and the library's
+  `RootfsCache::pull`): it re-checks every unpinned OCI tag against the
+  registry digest, and every distro reference against the digest the
+  distro publishes for the file it names today, then downloads only
+  what moved — `docker pull` semantics, so `ubuntu:24.04` follows its
+  series to a new point release instead of pinning the one first
+  downloaded. Digest pins are immutable to both. On a network error
+  `pull` keeps the cached image with a warning. `--no-cache` is the
+  force-redownload escape hatch, and it resolves upstream like a pull.
+  The trade: a stale `:latest`, alias or distro series boots until
+  someone pulls, exactly as in docker.
 - Concurrent runs of the same image are safe, not efficient: each
   writes its own partial file and the last atomic rename wins, so two
   racers download twice rather than corrupt anything.

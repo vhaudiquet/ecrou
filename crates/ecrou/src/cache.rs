@@ -17,41 +17,63 @@ use crate::progress::Progress;
 use crate::registry::fetch_oci_digest;
 use crate::Result;
 
-/// Whether an OCI image with an unpinned tag has moved since it was
-/// cached: fetch the current manifest digest from the registry and
-/// compare it against the digest stored from the last download. A
-/// digest pin is never checked; a network error keeps the cache
-/// rather than hard-failing; anything else is simply current.
-pub(crate) fn oci_freshness_changed(source: &ImageSource, cache_path: &Path) -> bool {
+/// Whether the cached entry has moved upstream since it was written.
+///
+/// An unpinned OCI tag moves when the registry's manifest digest moves; a
+/// distro reference moves when the distro republishes it under a new file
+/// — an Ubuntu series publishes a tarball per point release, so `24.04`
+/// points at `24.04.5` today and `24.04.6` later. Both compare against the
+/// digest recorded from the last download. A digest pin is immutable and
+/// never checked; a lookup failure keeps the cache rather than
+/// hard-failing, because freshness is a pull-time re-check, not a gate.
+pub(crate) fn entry_moved(source: &ImageSource, cache_path: &Path, arch: &str) -> bool {
     if !cache_path.exists() {
         return false; // cache absent — the missing-file check triggers the download
     }
-    let ImageSource::OciImage {
-        registry,
-        repository,
-        tag,
-        digest,
-        ..
-    } = source
-    else {
-        return false;
+    let published = match source {
+        ImageSource::OciImage {
+            registry,
+            repository,
+            tag,
+            digest,
+            ..
+        } => {
+            // A digest pin is immutable by definition: the pin names the
+            // manifest. An unpinned tag is a mutable pointer — every one
+            // of them, not just ":latest" — so a pull re-checks them all.
+            if digest.is_some() {
+                return false;
+            }
+            match fetch_oci_digest(registry, repository, tag) {
+                Ok(current) => current.trim().to_string(),
+                Err(e) => {
+                    log::warn!("could not check image freshness ({}); using cache", e);
+                    return false;
+                }
+            }
+        }
+        ImageSource::DirectTarball { distro, version } => {
+            let artifact =
+                match crate::distro::resolve_distro_artifact(distro, version.as_deref(), arch) {
+                    Ok(artifact) => artifact,
+                    Err(e) => {
+                        log::warn!("could not check image freshness ({}); using cache", e);
+                        return false;
+                    }
+                };
+            let Some(sha256) = artifact.sha256 else {
+                log::warn!(
+                    "no published checksum for {}; using cache",
+                    cache_path.display()
+                );
+                return false;
+            };
+            sha256
+        }
+        ImageSource::LocalTarball { .. } => return false,
     };
-    // A digest pin is immutable by definition: the pin names the
-    // manifest. An unpinned tag is a mutable pointer — every one of
-    // them, not just ":latest" — so a pull re-checks them all.
-    if digest.is_some() {
-        return false;
-    }
-    match fetch_oci_digest(registry, repository, tag) {
-        Ok(current) => {
-            let stored = std::fs::read_to_string(digest_sidecar(cache_path)).ok();
-            stored.as_deref() != Some(current.trim())
-        }
-        Err(e) => {
-            log::warn!("could not check image freshness ({}); using cache", e);
-            false
-        }
-    }
+    let stored = std::fs::read_to_string(digest_sidecar(cache_path)).ok();
+    stored.as_deref().map(str::trim) != Some(published.as_str())
 }
 
 /// An exclusive advisory lock on one cache entry, held while a run
@@ -333,6 +355,6 @@ mod tests {
         )
         .unwrap();
         let existing = tempfile::NamedTempFile::new().unwrap();
-        assert!(!oci_freshness_changed(&pinned, existing.path()));
+        assert!(!entry_moved(&pinned, existing.path(), "amd64"));
     }
 }

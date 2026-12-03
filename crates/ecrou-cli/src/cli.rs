@@ -32,7 +32,8 @@ pub enum Command {
     Run(RunArgs),
     /// Download an image from a registry
     ///
-    /// Unpinned OCI tags are re-checked against the registry digest
+    /// Unpinned OCI tags are re-checked against the registry digest,
+    /// distro references against the digest the distro publishes today,
     /// and floating distro aliases (latest, lts, edge) re-resolved;
     /// only an absent or moved entry is downloaded. `run` never
     /// contacts a registry on a cached image: this is the freshness

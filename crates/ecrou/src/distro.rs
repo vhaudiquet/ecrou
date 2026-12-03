@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
@@ -229,52 +229,213 @@ pub fn map_arch(distro: Distro, arch: &str) -> String {
     crate::utils::map_arch_for_distro(distro_name, arch)
 }
 
-/// Resolve the download URL for a known distro (optimized path)
-pub fn resolve_distro_url(distro: &Distro, version: Option<&str>, arch: &str) -> Result<String> {
-    Ok(match distro {
-        Distro::Ubuntu => resolve_ubuntu_url(version, arch),
-        Distro::Alpine => resolve_alpine_url(version, arch),
-    }?)
+/// The concrete artifact behind a distro tarball reference: where to
+/// download it and the sha256 the distro publishes for that file.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Artifact {
+    pub(crate) url: String,
+    pub(crate) sha256: Option<String>,
 }
 
-/// URL of the checksum artifact covering the tarball at `tarball_url`, when
-/// the distro publishes one.  Alpine ships a per-file `.sha256`; Ubuntu
-/// publishes a `SHA256SUMS` manifest per release directory.
-pub fn checksum_artifact_url(distro: &Distro, tarball_url: &str) -> Option<String> {
+/// ubuntu-base publishes one directory per series, holding the tarballs
+/// of its published point releases next to a `SHA256SUMS` index.
+const UBUNTU_BASE_ROOT: &str = "https://cdimage.ubuntu.com/ubuntu-base/releases";
+
+/// The codename ↔ series list Ubuntu publishes, and its LTS-only twin.
+const UBUNTU_META_RELEASE: &str = "https://changelogs.ubuntu.com/meta-release";
+const UBUNTU_META_RELEASE_LTS: &str = "https://changelogs.ubuntu.com/meta-release-lts";
+
+/// Resolve a distro tarball reference to the file to download.
+///
+/// Ubuntu is the authority on the file name: a series publishes one
+/// tarball per point release (`ubuntu-base-24.04.5-base-amd64.tar.gz`),
+/// older ones are pruned, and the name therefore cannot be spelled from
+/// the series alone. The series' `SHA256SUMS` index names the current
+/// one and carries its digest, so a single fetch answers both questions,
+/// and a missing index is an error — there is no file to guess at.
+///
+/// Alpine's URL follows from the version; its per-file `.sha256` is best
+/// effort and a failure degrades to an unverified download.
+pub(crate) fn resolve_distro_artifact(
+    distro: &Distro,
+    version: Option<&str>,
+    arch: &str,
+) -> anyhow::Result<Artifact> {
     match distro {
-        Distro::Alpine => Some(format!("{}.sha256", tarball_url)),
-        Distro::Ubuntu => {
-            let dir = tarball_url.rsplit_once('/')?.0;
-            Some(format!("{}/SHA256SUMS", dir))
-        }
+        Distro::Ubuntu => ubuntu_artifact(version, arch),
+        Distro::Alpine => alpine_artifact(version, arch),
     }
 }
 
-/// Ubuntu releases with base images: `(codename, YY.MM)`, oldest
-/// first. Static on purpose — `ubuntu:26.04` and `ubuntu:resolute`
-/// must resolve identically and offline, and a codename never changes
-/// meaning. A newer release than this table needs an entry only for
-/// its codename; its number always resolves without one.
-const UBUNTU_CODENAMES: &[(&str, &str)] = &[
-    ("xenial", "16.04"),
-    ("bionic", "18.04"),
-    ("cosmic", "18.10"),
-    ("disco", "19.04"),
-    ("eoan", "19.10"),
-    ("focal", "20.04"),
-    ("groovy", "20.10"),
-    ("hirsute", "21.04"),
-    ("impish", "21.10"),
-    ("jammy", "22.04"),
-    ("kinetic", "22.10"),
-    ("lunar", "23.04"),
-    ("mantic", "23.10"),
-    ("noble", "24.04"),
-    ("oracular", "24.10"),
-    ("plucky", "25.04"),
-    ("questing", "25.10"),
-    ("resolute", "26.04"),
-];
+fn ubuntu_artifact(version: Option<&str>, arch: &str) -> anyhow::Result<Artifact> {
+    let number = version.unwrap_or("latest");
+    // Resolution answers aliases and codenames; by download time the
+    // source carries a series number or a point release.
+    if !is_ubuntu_version_number(number) {
+        return Err(anyhow!(
+            "Ubuntu reference {number:?} is not a release: resolve the alias before downloading"
+        ));
+    }
+    let arch = map_arch(Distro::Ubuntu, arch);
+    // One directory per series, point releases included: `24.04.3`
+    // lives in `24.04`'s directory, which the index names.
+    let dir = format!(
+        "{UBUNTU_BASE_ROOT}/{}/release",
+        number.splitn(3, '.').take(2).collect::<Vec<_>>().join(".")
+    );
+    let sums_url = format!("{dir}/SHA256SUMS");
+    let text = fetch_text(&sums_url).with_context(|| {
+        format!(
+            "Ubuntu {number} publishes no base image index at {sums_url} \
+             (releases past end of life move to old-releases.ubuntu.com)"
+        )
+    })?;
+    let entries = parse_sums(&text);
+    let (name, sha256) = select_ubuntu_artifact(&entries, number, &arch).ok_or_else(|| {
+        anyhow!(
+            "Ubuntu {number} publishes nothing for {arch}: {}",
+            listing(&entries, &arch)
+        )
+    })?;
+    Ok(Artifact {
+        url: format!("{dir}/{name}"),
+        sha256: Some(sha256),
+    })
+}
+
+fn alpine_artifact(version: Option<&str>, arch: &str) -> anyhow::Result<Artifact> {
+    let url = resolve_alpine_url(version, arch)?;
+    let filename = url.rsplit('/').next().unwrap_or("");
+    let sha256 = match fetch_text(&format!("{url}.sha256")) {
+        Ok(text) => {
+            let digest = expected_digest(&text, filename);
+            if digest.is_none() {
+                log::warn!(
+                    "checksum artifact {url}.sha256 does not list {filename}; \
+                     proceeding without verification"
+                );
+            }
+            digest
+        }
+        Err(e) => {
+            log::warn!("could not fetch published checksum ({e}); proceeding without verification");
+            None
+        }
+    };
+    Ok(Artifact { url, sha256 })
+}
+
+/// GET a small text artifact: a release index or a checksum file.
+fn fetch_text(url: &str) -> anyhow::Result<String> {
+    let client = crate::download::http_client(Some(Duration::from_secs(30)))?;
+    let response = client
+        .get(url)
+        .send()
+        .with_context(|| format!("failed to fetch {url}"))?;
+    if !response.status().is_success() {
+        return Err(anyhow!("{url} answered HTTP {}", response.status()));
+    }
+    response
+        .text()
+        .with_context(|| format!("failed to read {url}"))
+}
+
+/// Split a sha256sum-style body into `(file name, digest)` pairs: lines
+/// of `<hex>  <name>` or `<hex> *<name>` (the binary-mode marker).
+fn parse_sums(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (digest, name) = (fields.next()?, fields.next()?);
+            Some((
+                name.trim_start_matches('*').to_string(),
+                digest.to_lowercase(),
+            ))
+        })
+        .collect()
+}
+
+/// The digest an index names for `filename`.
+fn expected_digest(text: &str, filename: &str) -> Option<String> {
+    parse_sums(text)
+        .into_iter()
+        .find(|(name, _)| name == filename)
+        .map(|(_, digest)| digest)
+}
+
+/// Pick the file `number` names for `arch` out of a series index.
+///
+/// A base tarball is `ubuntu-base-{version}-{variant}-{arch}.tar.gz`,
+/// where `{version}` is the bare series for its first release and
+/// `{series}.{point}` from the first point release on, and `{variant}`
+/// is `base` (`core` for 14.04). `number` names a series (`24.04`,
+/// which resolves to its newest published point release) or one tarball
+/// exactly (`24.04.3`, which must still be published — point releases
+/// are pruned).
+fn select_ubuntu_artifact(
+    entries: &[(String, String)],
+    number: &str,
+    arch: &str,
+) -> Option<(String, String)> {
+    let suffix = format!("-{arch}.tar.gz");
+    let exact = number.matches('.').count() >= 2;
+    let mut best: Option<(u64, bool, &str, &str)> = None;
+
+    for (name, digest) in entries {
+        let Some(rest) = name
+            .strip_prefix("ubuntu-base-")
+            .and_then(|r| r.strip_suffix(&suffix))
+        else {
+            continue;
+        };
+        let Some((version, variant)) = rest.split_once('-') else {
+            continue;
+        };
+        let point = if version == number {
+            0
+        } else if !exact {
+            let Some(rest) = version
+                .strip_prefix(number)
+                .and_then(|r| r.strip_prefix('.'))
+            else {
+                continue;
+            };
+            if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            match rest.parse() {
+                Ok(point) => point,
+                Err(_) => continue,
+            }
+        } else {
+            continue;
+        };
+        let better = match best {
+            Some((top, base, _, _)) => (point, variant == "base") > (top, base),
+            None => true,
+        };
+        if better {
+            best = Some((point, variant == "base", name, digest));
+        }
+    }
+    best.map(|(_, _, name, digest)| (name.to_string(), digest.to_string()))
+}
+
+/// What an index lists for `arch`, for an error that says why nothing
+/// matched.
+fn listing(entries: &[(String, String)], arch: &str) -> String {
+    let suffix = format!("-{arch}.tar.gz");
+    let mut names: Vec<&str> = entries
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| name.ends_with(&suffix))
+        .collect();
+    if names.is_empty() {
+        return format!("its SHA256SUMS lists nothing for {arch}");
+    }
+    names.sort_unstable();
+    format!("its SHA256SUMS lists {}", names.join(", "))
+}
 
 /// One entry of a meta-release file.
 #[derive(Debug, Clone, PartialEq)]
@@ -307,8 +468,9 @@ fn parse_ubuntu_meta_release(text: &str) -> Vec<UbuntuRelease> {
             flush(&mut current, &mut releases);
             current = Some((dist.trim().to_string(), String::new(), false));
         } else if let Some(version) = line.strip_prefix("Version: ") {
-            // "22.04", "22.04 LTS", "24.04.1 LTS" — normalise to YY.MM,
-            // the granularity ubuntu-base publishes.
+            // "22.04", "22.04 LTS", "24.04.1 LTS" — normalise to YY.MM:
+            // a codename names a series, and the published index, not
+            // this list, says which point release the series has.
             let raw = version.split_whitespace().next().unwrap_or("");
             if let Some((_, number, _)) = current.as_mut() {
                 *number = normalise_ubuntu_number(raw);
@@ -323,31 +485,51 @@ fn parse_ubuntu_meta_release(text: &str) -> Vec<UbuntuRelease> {
     releases
 }
 
-/// Fetch a meta-release file and return its releases.
-fn fetch_ubuntu_meta_releases(url: &str) -> anyhow::Result<Vec<UbuntuRelease>> {
-    let client = crate::download::http_client(Some(Duration::from_secs(30)))?;
-    let text = client
-        .get(url)
-        .send()
-        .with_context(|| format!("Failed to fetch {}", url))?
-        .text()
-        .with_context(|| format!("Failed to read {}", url))?;
-    Ok(parse_ubuntu_meta_release(&text))
+/// The last meta-release body fetched, kept in the cache directory. The
+/// codename ↔ series list is data, not build-time knowledge: a codename
+/// this build has never heard of resolves as soon as Ubuntu publishes it.
+/// Keeping the last body lets a boot that names a codename resolve
+/// without the network; a codename the stored body does not list (a new
+/// release, or no copy yet) costs one fetch.
+const UBUNTU_META_RELEASE_FILE: &str = "ubuntu-meta-release";
+
+fn stored_meta_release(cache_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(cache_dir.join(UBUNTU_META_RELEASE_FILE)).ok()
+}
+
+/// Best effort: a cache that cannot be written only costs the next
+/// codename reference a fetch.
+fn store_meta_release(cache_dir: &Path, body: &str) {
+    if std::fs::create_dir_all(cache_dir).is_ok() {
+        let _ = std::fs::write(cache_dir.join(UBUNTU_META_RELEASE_FILE), body);
+    }
+}
+
+/// Releases from a fresh fetch. Only the full list is worth keeping: the
+/// LTS-only twin carries a subset of the codenames.
+fn fetch_ubuntu_meta_releases(url: &str, cache_dir: &Path) -> anyhow::Result<Vec<UbuntuRelease>> {
+    let body = fetch_text(url)?;
+    if url == UBUNTU_META_RELEASE {
+        store_meta_release(cache_dir, &body);
+    }
+    Ok(parse_ubuntu_meta_release(&body))
 }
 
 /// The YY.MM number of the newest supported release in a meta-release file.
 /// Pass the LTS-only URL for the latest LTS, the full URL for the latest
 /// release.
-fn fetch_ubuntu_latest_number(url: &str) -> anyhow::Result<String> {
-    fetch_ubuntu_meta_releases(url)?
+fn fetch_ubuntu_latest_number(url: &str, cache_dir: &Path) -> anyhow::Result<String> {
+    fetch_ubuntu_meta_releases(url, cache_dir)?
         .into_iter()
         .rfind(|r| r.supported)
         .map(|r| r.number)
-        .ok_or_else(|| anyhow!("no supported Ubuntu release listed in {}", url))
+        .ok_or_else(|| anyhow!("no supported Ubuntu release listed in {url}"))
 }
 
-/// "24.04.1" names the same base release as "24.04": ubuntu-base
-/// publishes one tarball per YY.MM series.
+/// "24.04.5" and "24.04" name the same series, which is what a codename
+/// maps to. The list can run ahead of the published tarballs (20.04.6
+/// exists, but never got a base image), so the series is as far as this
+/// answer goes: the index picks the file.
 fn normalise_ubuntu_number(raw: &str) -> String {
     let mut parts = raw.splitn(3, '.');
     match (parts.next(), parts.next()) {
@@ -356,24 +538,31 @@ fn normalise_ubuntu_number(raw: &str) -> String {
     }
 }
 
-/// A codename becomes its YY.MM number: from the static table, or —
-/// for a release younger than this build's table — from meta-release.
-fn ubuntu_codename_to_number(codename: &str) -> anyhow::Result<String> {
+/// A codename becomes its YY.MM number, read from the cached
+/// meta-release body; a codename that body does not list triggers a
+/// fetch, so the answer tracks Ubuntu's publications rather than this
+/// build's age.
+fn ubuntu_codename_to_number(codename: &str, cache_dir: &Path) -> anyhow::Result<String> {
     let lower = codename.to_lowercase();
-    if let Some((_, number)) = UBUNTU_CODENAMES.iter().find(|(name, _)| *name == lower) {
-        return Ok((*number).to_string());
+    let number = |releases: &[UbuntuRelease]| {
+        releases
+            .iter()
+            .find(|r| r.codename == lower)
+            .map(|r| r.number.clone())
+    };
+
+    if let Some(body) = stored_meta_release(cache_dir) {
+        if let Some(number) = number(&parse_ubuntu_meta_release(&body)) {
+            return Ok(number);
+        }
     }
-    let releases = fetch_ubuntu_meta_releases("https://changelogs.ubuntu.com/meta-release")?;
-    releases
-        .iter()
-        .find(|r| r.codename == lower)
-        .map(|r| r.number.clone())
-        .ok_or_else(|| {
-            anyhow!(
-                "Unknown Ubuntu version {codename:?}: use the YY.MM number (e.g. 26.04) \
-                 or a known codename (e.g. resolute, noble)"
-            )
-        })
+    if let Some(number) = number(&fetch_ubuntu_meta_releases(UBUNTU_META_RELEASE, cache_dir)?) {
+        return Ok(number);
+    }
+    Err(anyhow!(
+        "Unknown Ubuntu version {codename:?}: use the YY.MM number (e.g. 26.04) \
+         or a codename Ubuntu lists (e.g. resolute, noble)"
+    ))
 }
 
 /// Fetch the current Alpine minirootfs version from latest-releases.yaml on the CDN.
@@ -443,21 +632,29 @@ fn fetch_alpine_minor_version(minor: &str, arch: &str) -> anyhow::Result<String>
 }
 
 /// The version a reference resolves to without touching the network,
-/// when it names one entry exactly: an Ubuntu YY.MM number, a codename
-/// this build's table knows, or a full Alpine X.Y.Z. Floating
-/// references — "latest", "lts", "edge", an Alpine "X.Y" series —
-/// return None and need the network or the cache to answer.
-pub(crate) fn offline_resolved_version(distro: &Distro, version: Option<&str>) -> Option<String> {
+/// when it names one entry exactly: an Ubuntu YY.MM series or point
+/// release, an Ubuntu codename the cache's meta-release copy lists, or a
+/// full Alpine X.Y.Z. Floating references — "latest", "lts", "edge", an
+/// Alpine "X.Y" series — return None and need the network or the cache
+/// to answer.
+pub(crate) fn offline_resolved_version(
+    distro: &Distro,
+    version: Option<&str>,
+    cache_dir: &Path,
+) -> Option<String> {
     let v = version.unwrap_or("latest");
     match distro {
         Distro::Ubuntu => {
             if is_ubuntu_version_number(v) {
-                Some(normalise_ubuntu_number(v))
+                Some(v.to_string())
             } else {
-                UBUNTU_CODENAMES
-                    .iter()
-                    .find(|(name, _)| *name == v.to_lowercase())
-                    .map(|(_, number)| number.to_string())
+                // A codename is one release, and the stored list says
+                // which one. Without that list the reference floats.
+                let body = stored_meta_release(cache_dir)?;
+                parse_ubuntu_meta_release(&body)
+                    .into_iter()
+                    .find(|r| r.codename == v.to_lowercase())
+                    .map(|r| r.number)
             }
         }
         Distro::Alpine => {
@@ -468,39 +665,43 @@ pub(crate) fn offline_resolved_version(distro: &Distro, version: Option<&str>) -
     }
 }
 
-/// Resolve the canonical version string for a distro, performing a network lookup
-/// only when the requested version is a floating alias (e.g. "latest", "lts").
-/// The returned string is suitable for use as a stable cache key.
+/// Resolve the canonical version string for a distro: a series number
+/// (Ubuntu YY.MM) or point release, an Alpine X.Y.Z or edge date. The
+/// network answers only what this build cannot derive — a floating alias
+/// ("latest", "lts"), or a codename the cache's meta-release copy does
+/// not list. The result names a cache key and, for Ubuntu, the release
+/// directory the download index lives in.
 pub fn resolve_distro_version(
     distro: &Distro,
     version: Option<&str>,
     arch: &str,
+    cache_dir: &Path,
 ) -> Result<String> {
     Ok(match distro {
-        Distro::Ubuntu => resolve_ubuntu_version(version),
+        Distro::Ubuntu => resolve_ubuntu_version(version, cache_dir),
         Distro::Alpine => resolve_alpine_version(version, arch),
     }?)
 }
 
-fn resolve_ubuntu_version(version: Option<&str>) -> anyhow::Result<String> {
+fn resolve_ubuntu_version(version: Option<&str>, cache_dir: &Path) -> anyhow::Result<String> {
     let version = version.unwrap_or("latest");
     match version {
-        "latest" => fetch_ubuntu_latest_number("https://changelogs.ubuntu.com/meta-release"),
-        "lts" | "latest-lts" => {
-            fetch_ubuntu_latest_number("https://changelogs.ubuntu.com/meta-release-lts")
-        }
-        other => {
-            if is_ubuntu_version_number(other) {
-                Ok(normalise_ubuntu_number(other))
-            } else {
-                ubuntu_codename_to_number(other)
-            }
-        }
+        "latest" => fetch_ubuntu_latest_number(UBUNTU_META_RELEASE, cache_dir),
+        "lts" | "latest-lts" => fetch_ubuntu_latest_number(UBUNTU_META_RELEASE_LTS, cache_dir),
+        // A number is the release itself: YY.MM names a series (the
+        // download takes its current point release from the published
+        // index) and YY.MM.P names one published tarball exactly.
+        // `ubuntu:24.04` and `ubuntu:noble` therefore resolve to the
+        // same string, offline and identically.
+        other if is_ubuntu_version_number(other) => Ok(other.to_string()),
+        other => ubuntu_codename_to_number(other, cache_dir),
     }
 }
 
-/// Returns true for strings of the form "YY.MM" or "YY.MM.Z" — every
-/// dot-separated component numeric. Point releases normalise to YY.MM.
+/// Returns true for strings of the form "YY.MM" or "YY.MM.P" — every
+/// dot-separated component numeric. A series and its point releases are
+/// different references: the series follows the newest published point
+/// release, a point release names one tarball.
 fn is_ubuntu_version_number(s: &str) -> bool {
     let parts: Vec<&str> = s.split('.').collect();
     (2..=3).contains(&parts.len())
@@ -529,14 +730,6 @@ fn resolve_alpine_version(version: Option<&str>, arch: &str) -> anyhow::Result<S
             }
         }
     })
-}
-
-fn resolve_ubuntu_url(version: Option<&str>, arch: &str) -> anyhow::Result<String> {
-    let number = resolve_ubuntu_version(version)?;
-    let arch = map_arch(Distro::Ubuntu, arch);
-    Ok(format!(
-        "https://cdimage.ubuntu.com/ubuntu-base/releases/{number}/release/ubuntu-base-{number}-base-{arch}.tar.gz"
-    ))
 }
 
 fn resolve_alpine_url(version: Option<&str>, arch: &str) -> anyhow::Result<String> {
@@ -575,28 +768,188 @@ fn resolve_alpine_url(version: Option<&str>, arch: &str) -> anyhow::Result<Strin
 mod tests {
     use super::*;
 
+    const SHA256_24_04_3: &str = "6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9";
+    const SHA256_24_04_5: &str = "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86";
+
+    /// The shape of a real ubuntu-base `SHA256SUMS`: several point
+    /// releases side by side, the binary-mode `*` marker, every
+    /// architecture per file.
+    fn ubuntu_sums() -> String {
+        format!(
+            "{SHA256_24_04_3} *ubuntu-base-24.04.3-base-amd64.tar.gz\n\
+             {SHA256_24_04_3} *ubuntu-base-24.04.3-base-arm64.tar.gz\n\
+             {SHA256_24_04_5} *ubuntu-base-24.04.5-base-amd64.tar.gz\n\
+             {SHA256_24_04_5} *ubuntu-base-24.04.5-base-arm64.tar.gz\n"
+        )
+    }
+
     #[test]
-    fn checksum_artifact_url_per_distro() {
+    fn a_series_index_names_its_newest_point_release() {
+        // The bug this replaces: the URL was spelled from the series
+        // number (`ubuntu-base-24.04-base-…`), a file the index never
+        // lists, so every Ubuntu download 404'd.
+        let entries = parse_sums(&ubuntu_sums());
+        let (name, digest) = select_ubuntu_artifact(&entries, "24.04", "amd64").unwrap();
+        assert_eq!(name, "ubuntu-base-24.04.5-base-amd64.tar.gz");
+        assert_eq!(digest, SHA256_24_04_5);
+        // The arch picks its own file.
         assert_eq!(
-            checksum_artifact_url(
-                &Distro::Alpine,
-                "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-minirootfs-3.23.0-x86_64.tar.gz"
-            )
-            .as_deref(),
-            Some(
-                "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-minirootfs-3.23.0-x86_64.tar.gz.sha256"
-            )
+            select_ubuntu_artifact(&entries, "24.04", "arm64")
+                .unwrap()
+                .0,
+            "ubuntu-base-24.04.5-base-arm64.tar.gz"
+        );
+        // A series does not answer for an arch it never published.
+        assert_eq!(select_ubuntu_artifact(&entries, "24.04", "riscv64"), None);
+        // Nor for another series.
+        assert_eq!(select_ubuntu_artifact(&entries, "26.04", "amd64"), None);
+        // "24.0" must not match "24.04.5".
+        assert_eq!(select_ubuntu_artifact(&entries, "24.0", "amd64"), None);
+    }
+
+    #[test]
+    fn a_point_release_names_its_own_tarball_and_only_that_one() {
+        let entries = parse_sums(&ubuntu_sums());
+        assert_eq!(
+            select_ubuntu_artifact(&entries, "24.04.3", "amd64")
+                .unwrap()
+                .0,
+            "ubuntu-base-24.04.3-base-amd64.tar.gz"
+        );
+        // A pruned point release is an error, never a silent newer one.
+        assert_eq!(select_ubuntu_artifact(&entries, "24.04.4", "amd64"), None);
+    }
+
+    #[test]
+    fn a_series_opening_release_ranks_below_its_point_releases() {
+        // 22.04 published the bare series tarball first, then .1, .2…
+        let text = format!(
+            "{SHA256_24_04_3} *ubuntu-base-22.04-base-amd64.tar.gz\n\
+             {SHA256_24_04_5} *ubuntu-base-22.04.5-base-amd64.tar.gz\n"
+        );
+        let entries = parse_sums(&text);
+        assert_eq!(
+            select_ubuntu_artifact(&entries, "22.04", "amd64")
+                .unwrap()
+                .0,
+            "ubuntu-base-22.04.5-base-amd64.tar.gz"
         );
         assert_eq!(
-            checksum_artifact_url(
-                &Distro::Ubuntu,
-                "https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04-base-amd64.tar.gz"
-            )
-            .as_deref(),
-            Some(
-                "https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/SHA256SUMS"
-            )
+            select_ubuntu_artifact(&entries, "22.04", "amd64")
+                .unwrap()
+                .1,
+            SHA256_24_04_5
         );
+    }
+
+    #[test]
+    fn the_core_variant_of_old_releases_is_an_artifact_too() {
+        // 14.04 ships `-core-`, not `-base-`.
+        let text = format!("{SHA256_24_04_3} *ubuntu-base-14.04-core-amd64.tar.gz\n");
+        let entries = parse_sums(&text);
+        assert_eq!(
+            select_ubuntu_artifact(&entries, "14.04", "amd64")
+                .unwrap()
+                .0,
+            "ubuntu-base-14.04-core-amd64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn malformed_index_lines_are_skipped() {
+        let mut text = String::from("not-a-checksum-line\n");
+        text.push_str(SHA256_24_04_3);
+        text.push('\n');
+        text.push_str(&format!(
+            "{SHA256_24_04_3} *ubuntu-base-24.04.5-base-amd64.tar.gz\n"
+        ));
+        let entries = parse_sums(&text);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "ubuntu-base-24.04.5-base-amd64.tar.gz");
+        assert_eq!(
+            expected_digest(&text, "ubuntu-base-24.04.5-base-amd64.tar.gz").as_deref(),
+            Some(SHA256_24_04_3)
+        );
+        assert_eq!(expected_digest(&text, "absent.tar.gz"), None);
+    }
+
+    #[test]
+    fn a_codename_resolves_from_the_cached_meta_release_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing stored yet: a codename is not a version number, so
+        // resolving it would need the network.
+        assert_eq!(
+            offline_resolved_version(&Distro::Ubuntu, Some("noble"), dir.path()),
+            None
+        );
+        std::fs::write(
+            dir.path().join(UBUNTU_META_RELEASE_FILE),
+            "Dist: noble\nVersion: 24.04.5 LTS\nSupported: 1\n\
+             Dist: resolute\nVersion: 26.04.1 LTS\nSupported: 1\n\
+             Dist: plucky\nVersion: 25.04\nSupported: 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            offline_resolved_version(&Distro::Ubuntu, Some("noble"), dir.path()).as_deref(),
+            Some("24.04")
+        );
+        assert_eq!(
+            offline_resolved_version(&Distro::Ubuntu, Some("NOBLE"), dir.path()).as_deref(),
+            Some("24.04")
+        );
+        // A number needs no list at all, series or point release.
+        assert_eq!(
+            offline_resolved_version(&Distro::Ubuntu, Some("26.04"), dir.path()).as_deref(),
+            Some("26.04")
+        );
+        assert_eq!(
+            offline_resolved_version(&Distro::Ubuntu, Some("24.04.5"), dir.path()).as_deref(),
+            Some("24.04.5")
+        );
+        // A floating alias stays floating.
+        assert_eq!(
+            offline_resolved_version(&Distro::Ubuntu, Some("lts"), dir.path()),
+            None
+        );
+    }
+
+    #[test]
+    fn ubuntu_series_codenames_and_point_releases_resolve_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(UBUNTU_META_RELEASE_FILE),
+            "Dist: noble\nVersion: 24.04.5 LTS\nSupported: 1\n\
+             Dist: resolute\nVersion: 26.04.1 LTS\nSupported: 1\n",
+        )
+        .unwrap();
+        // The alias promise: number and codename are the same image —
+        // same resolved version, so the same cache key. No network.
+        assert_eq!(
+            resolve_ubuntu_version(Some("26.04"), dir.path()).unwrap(),
+            resolve_ubuntu_version(Some("resolute"), dir.path()).unwrap()
+        );
+        assert_eq!(
+            resolve_ubuntu_version(Some("resolute"), dir.path()).unwrap(),
+            "26.04"
+        );
+        assert_eq!(
+            resolve_ubuntu_version(Some("NOBLE"), dir.path()).unwrap(),
+            "24.04"
+        );
+        // A point release is a tarball of its own: asking for one must
+        // not silently hand back a different one.
+        assert_eq!(
+            resolve_ubuntu_version(Some("24.04.2"), dir.path()).unwrap(),
+            "24.04.2"
+        );
+    }
+
+    #[test]
+    fn artifact_resolution_refuses_an_unresolved_ubuntu_alias() {
+        // Download time sees a resolved version; an alias reaching it is
+        // a caller bug, and says so without a network round trip.
+        let err = ubuntu_artifact(Some("noble"), "amd64").unwrap_err();
+        assert!(err.to_string().contains("not a release"), "{err}");
     }
 
     fn oci(registry: &str, repository: &str, tag: &str) -> ImageSource {
@@ -784,28 +1137,5 @@ mod tests {
         // A point release normalises to YY.MM
         let text = "Dist: noble\nVersion: 24.04.2 LTS\nSupported: 1\n";
         assert_eq!(parse_ubuntu_meta_release(text)[0].number, "24.04");
-    }
-
-    #[test]
-    fn ubuntu_numbers_and_codenames_resolve_offline_and_identically() {
-        // The alias promise: number and codename are the same image —
-        // same resolved version, same URL, same cache key. No network.
-        assert_eq!(
-            resolve_ubuntu_version(Some("26.04")).unwrap(),
-            resolve_ubuntu_version(Some("resolute")).unwrap()
-        );
-        assert_eq!(resolve_ubuntu_version(Some("resolute")).unwrap(), "26.04");
-        assert_eq!(resolve_ubuntu_version(Some("NOBLE")).unwrap(), "24.04");
-        // Point releases normalise to the series.
-        assert_eq!(resolve_ubuntu_version(Some("24.04.2")).unwrap(), "24.04");
-        let url = resolve_ubuntu_url(Some("resolute"), "amd64").unwrap();
-        assert_eq!(
-            url,
-            "https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04-base-amd64.tar.gz"
-        );
-        assert_eq!(
-            resolve_ubuntu_url(Some("26.04"), "amd64").unwrap(),
-            resolve_ubuntu_url(Some("resolute"), "amd64").unwrap()
-        );
     }
 }
