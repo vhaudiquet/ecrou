@@ -16,9 +16,25 @@ sudo snap connect ecrou:kvm
 
 macOS (Apple Silicon, Homebrew):
 ```
-brew trust --tap libkrun/krun
 brew install vhaudiquet/ecrou/ecrou
 ```
+
+Any Linux or Apple Silicon macOS can use the self-contained tarball
+instead. The engine rides in `lib/ecrou`, so nothing else needs
+installing (KVM on Linux, Hypervisor.framework on macOS):
+
+```
+v=0.2.0
+curl -LO "https://github.com/vhaudiquet/ecrou/releases/download/v$v/ecrou-v$v-linux-amd64.tar.gz"
+mkdir -p ~/.local
+tar -C ~/.local -xzf "ecrou-v$v-linux-amd64.tar.gz" --strip-components=1
+~/.local/bin/ecrou run --quiet alpine -- uname -r
+```
+
+`ecrou-v$v-linux-arm64.tar.gz` and `ecrou-v$v-darwin-arm64.tar.gz` are
+the other two assets. Extracting the tarball anywhere works too:
+`bin/ecrou` looks for the engine next to itself, so a symlink in
+`~/.local/bin` pointing into the extracted tree resolves as well.
 
 ### Usage
 

@@ -74,7 +74,6 @@ Everything the host process may do, and nothing else:
   parent directory (the engine binds the socket there; the run removes
   a stale socket first)
 - exec: itself; libraries via `dlopen` (`libkrun.so.1`, libkrunfw);
-  e2fsprogs helpers (`mkfs.ext4`, `debugfs`) as child processes, and
   `cp` for the per-run image copy
 - `/dev/kvm`: open, ioctl, mmap
 - net: TCP and UDP client sockets; with TSI these carry the guest's
@@ -149,12 +148,24 @@ appended. `ecrou::control` is the host-side codec.
 Ephemeral rootfs, durable workspace. The base system is a scratch copy
 of the image; it exists only for the run and dies with it. Persistence
 crosses a share or it does not happen. The rootfs crosses as a raw
-ext4 image: mke2fs builds a cache image straight from the image
-tarball, the run copies it into a scratch directory, and the engine
-attaches it as a virtio-blk disk the init blob mounts at `/`. No
-initramfs and no cpio builder, and no extraction to a host tree —
+ext4 image: the image builder writes a cache image straight from the
+image tarball, the run copies it into a scratch directory, and the
+engine attaches it as a virtio-blk disk the init blob mounts at
+`/`. No initramfs and no cpio builder, and no extraction to a host
+tree —
 an unprivileged extract cannot preserve a tar's owners, and the
 tarball-to-image pipeline never needs one.
+
+**The image builder.** `rust-fs-ext4` writes the volume in process:
+it formats an ext4 filesystem (extents, 64-bit block groups, metadata
+checksums, no journal), then applies the tar entries with their
+recorded uid, gid, mode, mtime and xattrs, including device nodes,
+FIFOs and hard links. The same driver serves the per-run provisioning
+and the exit-code read, so no image step shells out. e2fsprogs is not
+a runtime dependency; the tests use `e2fsck` as an oracle when it is
+installed. The image is disposable, so a journal is not worth its
+write cost: a corrupt image is rebuilt from the tarball, and the init
+blob syncs before it exits, which keeps the control file durable.
 
 **Workspace shares.** `-v HOST:GUEST[:ro]`, one virtiofs share per
 entry. The host side is plain fs; the guest init mounts each share at
@@ -162,17 +173,16 @@ its guest path. There is no implicit share: an empty machine is the
 default, and the consumer chooses what crosses — a sandbox runtime
 does not silently attach the caller's cwd.
 
-Ownership is real inside the machine. The image bakes the ownership
-the archive records — mke2fs reads uid and gid from the tarball — and
-the guest runs as root on a real filesystem, so `chown` inside the
-machine works, including recursive ones that a virtiofs share owned by
-the host user refuses with EPERM. Shares remain the honest exception:
-the host side belongs to the host user, so writes through a share land
-owned by the host user and a guest chown there fails exactly as it
-would on the host.
+Ownership is real inside the machine. The image bakes the uid and
+gid the archive records, and the guest runs as root on a real
+filesystem, so `chown` inside the machine works, including recursive
+ones that a virtiofs share owned by the host user refuses with EPERM.
+Shares remain the honest exception: the host side belongs to the host
+user, so writes through a share land owned by the host user and a
+guest chown there fails exactly as it would on the host.
 
-**The guest init.** A small script written into the image copy
-through debugfs for every run: it mounts each share, cds to the
+**The guest init.** A small script written into the image copy by the
+image builder for every run: it mounts each share, cds to the
 workdir, runs the
 payload, and writes the exit code to the control file. It never execs
 — the init must outlive the payload to report it — and has no
@@ -338,8 +348,8 @@ stop:
 - **T8, snap e2e.** CI builds the snap and runs `ecrou run --quiet -e
   DEBIAN_FRONTEND=noninteractive ubuntu -- "apt update && apt install
   -y fastfetch && fastfetch --pipe --logo none"` inside it: strict
-  confinement, KVM through the plug, the staged e2fsprogs, apt across
-  the TSI proxy, and the payload's exit code back through the control
+  confinement, KVM through the plug, apt across the TSI proxy, and
+  the payload's exit code back through the control
   file. `--pipe --logo none` keeps the receipt greppable; the console
   is a serial port and fastfetch decorates a tty with cursor escapes.
   A boot of alpine (`uname -r` differing from the host's) runs before
@@ -357,26 +367,29 @@ stop:
 
 ## macOS
 
-The same ABI, a different substrate. The engine is dlopen'd from the
-Homebrew kegs (`libkrun` from the `libkrun/homebrew-krun` tap, which
-builds the HVF backend and links Hypervisor.framework); the keg path
-is a search fallback, not a hard-coded prefix, and the run fails with
-a remediation naming the tap when the library is absent. macOS needs
-no snap: no store sandbox, no staged libraries — Homebrew's prefix is
-the distribution channel. There is no riscv64 or amd64 build; libkrun
-supports Hypervisor.framework on arm64 only.
+The same ABI, a different host. The engine is dlopen'd from the
+release tarball's `lib/ecrou` when the binary runs from an extracted
+tree, and from the Homebrew kegs (`libkrun` from the
+`libkrun/homebrew-krun` tap, which builds the HVF backend and links
+Hypervisor.framework) for a source build. The keg path is a search
+fallback, not a hard-coded prefix, and the run fails with a
+remediation naming the tap when neither is present. macOS needs no
+snap: no store sandbox, no staged libraries. The release tarball
+carries the engine, and Homebrew pours that tarball. There is no
+riscv64 or amd64 build; libkrun supports Hypervisor.framework on
+arm64 only.
 
 Two macOS facts shape the code:
 
 **Bare-soname dlopens.** The engine loads `libkrunfw.5.dylib` by bare
-soname at `krun_start_enter`, and a libarchive-capable `mke2fs` loads
-`libarchive.13.dylib` the same way. dyld never searches the brew
-prefix, and it reads `DYLD_FALLBACK_LIBRARY_PATH` once, at process
-startup — a setenv afterwards is invisible to it. The CLI therefore
-re-execs itself (exec restarts dyld) when the variable is unset and
-the kegs exist; library consumers must set the variable themselves
-before their process starts. mkfs children are exec'd fresh, so the
-per-spawn env in image.rs works regardless.
+soname at `krun_start_enter`. dyld never searches the brew prefix or
+the directory holding the loaded library, and it reads
+`DYLD_FALLBACK_LIBRARY_PATH` once, at process startup, so a setenv
+afterwards is invisible to it. The CLI therefore re-execs itself once
+(exec restarts dyld) with the directories beside the executable
+first and any value the caller had after them; an `ECROU_DYLD_REEXEC`
+marker stops a second pass. Library consumers must set the variable
+themselves before their process starts.
 
 **The hypervisor entitlement.** Hypervisor.framework grants VM
 creation only to binaries signed with the
@@ -392,19 +405,17 @@ formula, the same pattern krunkit's formula carries, and the release
 tarball's codesign step); a `cargo build` developer re-signs after
 each build, per the README snippet.
 
-The ext4 image is built the same way as on Linux, with one fallback:
-when the found `mke2fs` cannot populate from a tarball (Homebrew's
-e2fsprogs bottle builds without libarchive), the image builder
-unpacks the rootfs to a tree and lets mke2fs populate from the
-directory — slower, and run states it in the log. The T6 strace audit
+The ext4 image is built the same way as on Linux: the binary writes
+it itself, so macOS needs no e2fsprogs and there is no per-host
+tarball fallback to pick. The T6 strace audit
 and the `/dev/kvm` gating stay Linux-only: strace does not exist on
 macOS and the hypervisor gate is the entitlement probe instead. CI
 runs the whole gate on a `macos-26` runner; hosted macOS runners
 expose no Hypervisor.framework, so the boot e2e is the Linux snap
 e2e and any real Mac — CI only asserts that the probe loads the
 engine from the krun tap and reports the HVF absence. The release
-workflow ships a signed darwin-arm64 tarball (build and sign only,
-no boot).
+workflow ships a signed darwin-arm64 tarball with the engine in
+`lib/ecrou` (build and sign only, no boot).
 
 ## Homebrew
 
@@ -417,19 +428,18 @@ and the entitlement signature survives, which a rebuild here would
 strip. The tap repo is a publish target, not the source of
 truth: the release workflow rewrites the formula's url/sha256 for
 the release tarball and pushes it (gated on a `HOMEBREW_TAP_TOKEN`
-PAT; without the secret the job no-ops). The formula carries the runtime
-dependencies (`libkrun` from the krun tap, `e2fsprogs`, `libarchive`),
-builds from source with cargo, and re-signs the binary with the
-entitlements plist from `packaging/homebrew/` — brew bottles are
-ad-hoc signed, so the signature is part of the formula's install,
-not of the artifact. The in-repo formula's tag pin is a placeholder:
+PAT; without the secret the job no-ops). The formula has no runtime
+dependencies: the tarball carries the engine in `lib/ecrou` and the
+binary builds its images itself. It pours `bin/ecrou` and `lib/ecrou`
+as they are, so the entitlement signature CI applied is the one that
+runs. The in-repo formula's tag pin is a placeholder:
 the release workflow rewrites url and sha256 (of the release asset,
 not the source archive — they are different files) when it pushes
 the formula to the tap. Homebrew's tap-trust gate refuses dependencies
-from third-party taps until their tap is trusted, so the README
-leads with `brew trust --tap libkrun/krun` and CI trusts the tap
-before its install; removing that tax is another argument for
-libkrun landing in homebrew-core.
+from third-party taps until their tap is trusted, so CI still trusts
+the krun tap before installing libkrun for the source path and the
+probe. A tarball install depends on no tap but the ecrou one, so the
+tax is gone from the user's install.
 
 ## Snap packaging
 
@@ -439,19 +449,20 @@ request and a later product decision.
 
 The snap stages `libkrun.so.1` (built with the `blk` feature: the
 virtio-blk device is what carries the rootfs) and libkrunfw next to
-the binary, plus e2fsprogs for `mkfs.ext4` and `debugfs`; the
-kernel ships inside libkrunfw, so there is nothing else to fetch or
-stage. No Ubuntu release publishes a `libkrun.so.1` package today, and
-libkrunfw5 exists only in the current development series' universe,
-not in any LTS the snap bases ship from — so one part builds libkrun
-from source and one fetches the libkrunfw5 .deb from the Ubuntu
-archives, per architecture (the main archive for amd64 and arm64, the
-ports archive for riscv64), each pinned by digest. snapcraft puts
-staged libraries on `LD_LIBRARY_PATH` at runtime, which is exactly the
-resolution path the `dlopen` in krun.rs takes; there is no ldconfig
-and no host dependency. When an LTS base archive ships both packages,
-both parts shrink to `stage-packages` entries and the from-source
-build is deleted.
+the binary. The kernel ships inside libkrunfw, so there is nothing
+else to fetch or stage, and the image builder is in the binary, so
+e2fsprogs is not staged either. No Ubuntu release publishes a
+`libkrun.so.1` package today, and libkrunfw5 exists only in the
+current development series' universe, not in any LTS the snap bases
+ship from, so one part builds libkrun from source and one fetches the
+libkrunfw5 .deb from the Ubuntu archives, per architecture (the main
+archive for amd64 and arm64, the ports archive for riscv64), each
+pinned by digest. snapcraft puts staged libraries on
+`LD_LIBRARY_PATH` at runtime, and krun.rs also looks for them through
+the executable-relative candidates (`$SNAP/lib`); there is no
+ldconfig and no host dependency. When an LTS base archive ships both
+packages, both parts shrink to `stage-packages` entries and the
+from-source build is deleted.
 
 ## Later
 
