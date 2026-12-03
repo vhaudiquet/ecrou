@@ -17,6 +17,10 @@
 //! size. A pty channel has no timeout; a control hangup closes the
 //! terminal and hangs up the command's process group.
 //!
+//! A PORT_OPEN frame switches the channel to raw bytes: the helper
+//! connects to that loopback TCP port, answers [`FrameKind::PortOk`],
+//! and then both directions relay bytes until EOF.
+//!
 //! Every integer is big-endian. A frame is:
 //!
 //! ```text
@@ -83,6 +87,10 @@ pub enum FrameKind {
     PtyResize = 8,
     /// Guest to host: a chunk of pseudo-terminal output.
     PtyData = 9,
+    /// Host to guest: connect this channel to a loopback TCP port.
+    PortOpen = 10,
+    /// Guest to host: the port connection is up; raw bytes follow.
+    PortOk = 11,
 }
 
 impl FrameKind {
@@ -97,6 +105,8 @@ impl FrameKind {
             7 => Ok(FrameKind::PtyOpen),
             8 => Ok(FrameKind::PtyResize),
             9 => Ok(FrameKind::PtyData),
+            10 => Ok(FrameKind::PortOpen),
+            11 => Ok(FrameKind::PortOk),
             other => Err(invalid(format!("unknown control frame kind {other}"))),
         }
     }
@@ -158,6 +168,25 @@ impl Frame {
             )));
         }
         Ok(Frame::new(FrameKind::PtyData, channel, data.to_vec()))
+    }
+
+    /// A PORT_OPEN frame asking the helper to connect `channel` to a
+    /// loopback TCP port inside the guest.
+    pub fn port_open(channel: u32, port: u16) -> Self {
+        Frame::new(FrameKind::PortOpen, channel, port.to_be_bytes().to_vec())
+    }
+
+    /// A PORT_OK frame; every byte after it on the channel is raw.
+    pub fn port_ok(channel: u32) -> Self {
+        Frame::new(FrameKind::PortOk, channel, Vec::new())
+    }
+
+    /// The port, when this is a well-formed PORT_OPEN frame.
+    pub fn port(&self) -> Option<u16> {
+        if self.kind != FrameKind::PortOpen || self.payload.len() != 2 {
+            return None;
+        }
+        Some(u16::from_be_bytes(self.payload.as_slice().try_into().ok()?))
     }
 
     /// An EXIT frame carrying `code` for `channel`.
@@ -665,6 +694,22 @@ mod tests {
         assert!(PtyRequest::default().encode().is_err());
         let payload = [0u8; 12];
         assert!(PtyRequest::decode(&payload).is_err());
+    }
+
+    #[test]
+    fn port_frames_carry_the_port_and_an_empty_ok() {
+        let open = Frame::port_open(12, 3000);
+        assert_eq!(open.port(), Some(3000));
+        assert_eq!(open.payload, vec![0x0b, 0xb8]);
+        let mut wire = Vec::new();
+        open.write_to(&mut wire).unwrap();
+        let read = Frame::read_from(&mut wire.as_slice()).unwrap();
+        assert_eq!(read.port(), Some(3000));
+
+        let ok = Frame::port_ok(12);
+        assert_eq!(ok.kind, FrameKind::PortOk);
+        assert!(ok.payload.is_empty());
+        assert_eq!(ok.port(), None);
     }
 
     #[test]

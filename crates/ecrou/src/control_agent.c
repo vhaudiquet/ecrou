@@ -23,9 +23,11 @@
  */
 
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/vm_sockets.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pty.h>
 #include <signal.h>
@@ -51,6 +53,8 @@
 #define FRAME_PTY_OPEN 7
 #define FRAME_PTY_RESIZE 8
 #define FRAME_PTY_DATA 9
+#define FRAME_PORT_OPEN 10
+#define FRAME_PORT_OK 11
 
 #define FRAME_HEADER 9u
 #define MAX_FRAME (1024u * 1024u)
@@ -314,6 +318,11 @@ static void fail_channel(int fd, uint32_t channel, const char *message) {
     unsigned char code[4];
     put_be32(code, 126);
     write_frame(fd, FRAME_EXIT, channel, code, sizeof(code));
+}
+
+/* A non-terminal failure: no command exists to report an exit for. */
+static void error_only(int fd, uint32_t channel, const char *message) {
+    write_frame(fd, FRAME_ERROR, channel, message, (uint32_t)strlen(message));
 }
 
 static int read_frame(int fd, uint8_t *kind, uint32_t *channel,
@@ -1032,6 +1041,149 @@ static void run_pty(int fd, uint32_t channel, const unsigned char *payload,
 }
 
 /*
+ * Run one port channel: connect to a loopback TCP port from inside the
+ * guest, acknowledge, then pump raw bytes in both directions until
+ * both halves close. TSI carries the connect; the host never dials the
+ * VMM's loopback for this.
+ */
+static void run_port(int fd, uint32_t channel, const unsigned char *payload,
+                     uint32_t len) {
+    if (len != 2) {
+        error_only(fd, channel, "malformed PORT_OPEN frame");
+        return;
+    }
+    uint16_t port = be16(payload);
+    int remote = socket(AF_INET, SOCK_STREAM, 0);
+    if (remote < 0) {
+        error_only(fd, channel, "cannot open a socket");
+        return;
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    while (connect(remote, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "cannot connect to guest port %u: %s",
+                 (unsigned)port, strerror(errno));
+        error_only(fd, channel, msg);
+        close(remote);
+        return;
+    }
+    if (set_nonblocking(remote) != 0) {
+        error_only(fd, channel, "cannot set up the port channel");
+        close(remote);
+        return;
+    }
+    if (write_frame(fd, FRAME_PORT_OK, channel, NULL, 0) != 0) {
+        close(remote);
+        return;
+    }
+    if (set_nonblocking(fd) != 0) {
+        close(remote);
+        return;
+    }
+
+    int control_read = 1;
+    int remote_read = 1;
+    int control_write = 1;
+    int remote_write = 1;
+    struct byte_buffer to_remote;
+    struct byte_buffer to_control;
+    memset(&to_remote, 0, sizeof(to_remote));
+    memset(&to_control, 0, sizeof(to_control));
+
+    while (control_read || remote_read ||
+           to_remote.off < to_remote.len || to_control.off < to_control.len) {
+        struct pollfd fds[2];
+        fds[0].fd = fd;
+        fds[0].events = 0;
+        if (control_read) {
+            fds[0].events |= POLLIN | POLLRDHUP;
+        }
+        if (to_control.off < to_control.len && control_write) {
+            fds[0].events |= POLLOUT;
+        }
+        fds[0].revents = 0;
+        fds[1].fd = remote;
+        fds[1].events = 0;
+        if (remote_read) {
+            fds[1].events |= POLLIN | POLLRDHUP;
+        }
+        if (to_remote.off < to_remote.len && remote_write) {
+            fds[1].events |= POLLOUT;
+        }
+        fds[1].revents = 0;
+
+        int rc = poll(fds, 2, -1);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (rc == 0) {
+            continue;
+        }
+
+        if (fds[0].revents & POLLOUT) {
+            if (byte_buffer_flush(fd, &to_control) < 0) {
+                break;
+            }
+        }
+        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)) {
+            unsigned char buf[MAX_OUTPUT];
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n > 0) {
+                if (byte_buffer_append(&to_remote, buf, (size_t)n) != 0) {
+                    break;
+                }
+            } else if (n == 0) {
+                control_read = 0;
+            } else if (errno != EINTR && errno != EAGAIN) {
+                break;
+            }
+        }
+
+        if (fds[1].revents & POLLOUT) {
+            if (byte_buffer_flush(remote, &to_remote) < 0) {
+                break;
+            }
+        }
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)) {
+            unsigned char buf[MAX_OUTPUT];
+            ssize_t n = read(remote, buf, sizeof(buf));
+            if (n > 0) {
+                if (byte_buffer_append(&to_control, buf, (size_t)n) != 0) {
+                    break;
+                }
+            } else if (n == 0) {
+                remote_read = 0;
+            } else if (errno != EINTR && errno != EAGAIN) {
+                break;
+            }
+        }
+
+        if (!control_read && to_remote.off == to_remote.len && remote_write) {
+            shutdown(remote, SHUT_WR);
+            remote_write = 0;
+        }
+        if (!remote_read && to_control.off == to_control.len && control_write) {
+            shutdown(fd, SHUT_WR);
+            control_write = 0;
+        }
+    }
+
+    close(remote);
+    byte_buffer_free(&to_remote);
+    byte_buffer_free(&to_control);
+}
+
+/*
  * Dispatch one connection by its first frame. One connection carries
  * exactly one operation; the kind decides how the rest of the stream
  * is interpreted.
@@ -1042,8 +1194,10 @@ static void run_channel(int fd, uint8_t kind, uint32_t channel,
         run_exec(fd, channel, payload, len);
     } else if (kind == FRAME_PTY_OPEN) {
         run_pty(fd, channel, payload, len);
+    } else if (kind == FRAME_PORT_OPEN) {
+        run_port(fd, channel, payload, len);
     } else {
-        fail_channel(fd, channel, "expected an EXEC or PTY_OPEN frame");
+        fail_channel(fd, channel, "expected an EXEC, PTY_OPEN, or PORT_OPEN frame");
     }
 }
 
