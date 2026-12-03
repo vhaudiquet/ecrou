@@ -34,7 +34,10 @@ One engine, libkrun, driven through its stable C ABI (the
 API and is not the target). ecrou `dlopen`s `libkrun.so.1` at runtime
 and fails with a remediation message naming the install when it is
 missing; nothing links at build time, and the snap bundles the library
-plus libkrunfw next to itself.
+plus libkrunfw next to itself. The Linux tarball does the same under
+`lib/ecrou`, and its libkrun carries a `$ORIGIN` runpath, so the
+`libkrunfw.so.5` load finds the copy beside it and the extracted tree
+boots with no `LD_LIBRARY_PATH`.
 
 KVM is required on Linux, Hypervisor.framework on macOS; there is no
 TCG fallback. A machine without working KVM is `Error::KvmUnavailable`
