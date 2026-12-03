@@ -6,8 +6,10 @@
 //! Each connection is one channel: the host sends one [`FrameKind::Exec`]
 //! frame carrying an [`ExecRequest`], and receives [`FrameKind::Stdout`],
 //! [`FrameKind::Stderr`], an optional [`FrameKind::Error`], and finally
-//! one [`FrameKind::Exit`] frame tagged with that channel id. A
-//! connection dropped before the exit frame kills the command.
+//! one [`FrameKind::Exit`] frame tagged with that channel id. While the
+//! command runs, [`FrameKind::Stdin`] frames feed its standard input; a
+//! clean socket EOF closes that input. A connection whose output can no
+//! longer be written kills the command.
 //!
 //! Every integer is big-endian. A frame is:
 //!
@@ -46,6 +48,10 @@ const _: () = assert!(PORT >= 1024);
 /// legitimate frame comes close.
 pub const MAX_FRAME: usize = 1024 * 1024;
 
+/// The largest stdin or pty payload one frame carries, matching the
+/// helper's relay chunk.
+pub const MAX_DATA: usize = 32 * 1024;
+
 /// The frame header: payload length, kind, channel id.
 pub const HEADER_LEN: usize = 9;
 
@@ -63,6 +69,8 @@ pub enum FrameKind {
     Exit = 4,
     /// Guest to host: diagnostic text; an EXIT frame still follows.
     Error = 5,
+    /// Host to guest: raw standard input. One frame per 32 KiB chunk.
+    Stdin = 6,
 }
 
 impl FrameKind {
@@ -73,6 +81,7 @@ impl FrameKind {
             3 => Ok(FrameKind::Stderr),
             4 => Ok(FrameKind::Exit),
             5 => Ok(FrameKind::Error),
+            6 => Ok(FrameKind::Stdin),
             other => Err(invalid(format!("unknown control frame kind {other}"))),
         }
     }
@@ -98,6 +107,18 @@ impl Frame {
     /// An EXEC frame carrying `request` for `channel`.
     pub fn exec(channel: u32, request: &ExecRequest) -> io::Result<Self> {
         Ok(Frame::new(FrameKind::Exec, channel, request.encode()?))
+    }
+
+    /// A STDIN frame carrying `data` for `channel`. The helper writes
+    /// it to the running command's standard input.
+    pub fn stdin(channel: u32, data: &[u8]) -> io::Result<Self> {
+        if data.len() > MAX_DATA {
+            return Err(invalid(format!(
+                "stdin frame is {} bytes, over the {MAX_DATA}-byte cap",
+                data.len()
+            )));
+        }
+        Ok(Frame::new(FrameKind::Stdin, channel, data.to_vec()))
     }
 
     /// An EXIT frame carrying `code` for `channel`.
@@ -489,6 +510,19 @@ mod tests {
             Frame::new(FrameKind::Stdout, 1, vec![0; 4]).exit_code(),
             None
         );
+    }
+
+    #[test]
+    fn stdin_frames_roundtrip_and_stay_within_the_chunk_cap() {
+        let frame = Frame::stdin(7, b"typed input\n").unwrap();
+        assert_eq!(frame.kind, FrameKind::Stdin);
+        let mut bytes = Vec::new();
+        frame.write_to(&mut bytes).unwrap();
+        assert_eq!(Frame::read_from(&mut bytes.as_slice()).unwrap(), frame);
+
+        let too_big = Frame::stdin(7, &vec![0u8; MAX_DATA + 1]).unwrap_err();
+        assert!(too_big.to_string().contains("cap"), "{too_big}");
+        assert!(Frame::stdin(7, &vec![0u8; MAX_DATA]).is_ok());
     }
 
     #[test]

@@ -43,11 +43,14 @@
 #define FRAME_STDERR 3
 #define FRAME_EXIT 4
 #define FRAME_ERROR 5
+#define FRAME_STDIN 6
 
 #define FRAME_HEADER 9u
 #define MAX_FRAME (1024u * 1024u)
 #define MAX_OUTPUT (32u * 1024u)
+#define MAX_DATA (32u * 1024u)
 #define MAX_ARGS 4096u
+#define MAX_BUFFERED (1024u * 1024u)
 
 struct exec_request {
     char **argv;
@@ -114,6 +117,173 @@ static int write_frame(int fd, uint8_t kind, uint32_t channel,
     }
     if (len > 0 && write_full(fd, payload, len) != 0) {
         return -1;
+    }
+    return 0;
+}
+
+/*
+ * The socket runs nonblocking once the first frame is consumed. This
+ * reader keeps the partial header and payload between polls, so a
+ * host chunk split across reads never becomes a malformed frame.
+ */
+struct frame_reader {
+    unsigned char header[FRAME_HEADER];
+    size_t header_have;
+    uint8_t kind;
+    uint32_t channel;
+    unsigned char *payload;
+    uint32_t payload_len;
+    uint32_t payload_have;
+};
+
+static void frame_reader_reset(struct frame_reader *r) {
+    free(r->payload);
+    memset(r, 0, sizeof(*r));
+}
+
+/* 2: one frame is ready, 1: would block, 0: clean EOF, -1: error. */
+static int frame_reader_read(struct frame_reader *r, int fd) {
+    for (;;) {
+        if (r->header_have < FRAME_HEADER) {
+            ssize_t n = recv(fd, r->header + r->header_have,
+                             FRAME_HEADER - r->header_have, MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return 1;
+                }
+                return -1;
+            }
+            if (n == 0) {
+                return (r->header_have == 0 && r->payload_have == 0) ? 0 : -1;
+            }
+            r->header_have += (size_t)n;
+            if (r->header_have < FRAME_HEADER) {
+                continue;
+            }
+            r->payload_len = be32(r->header);
+            r->kind = r->header[4];
+            r->channel = be32(r->header + 5);
+            if (r->payload_len > MAX_FRAME) {
+                return -1;
+            }
+            r->payload_have = 0;
+            if (r->payload_len > 0) {
+                r->payload = malloc(r->payload_len);
+                if (r->payload == NULL) {
+                    return -1;
+                }
+            }
+        }
+        if (r->payload_have < r->payload_len) {
+            ssize_t n = recv(fd, r->payload + r->payload_have,
+                             r->payload_len - r->payload_have, MSG_DONTWAIT);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    return 1;
+                }
+                return -1;
+            }
+            if (n == 0) {
+                return -1;
+            }
+            r->payload_have += (uint32_t)n;
+        }
+        if (r->payload_have == r->payload_len) {
+            return 2;
+        }
+    }
+}
+
+/*
+ * Bytes waiting for a nonblocking destination. A partial write keeps
+ * the remainder; the poll loop asks for POLLOUT until it drains.
+ */
+struct byte_buffer {
+    unsigned char *data;
+    size_t len;
+    size_t off;
+};
+
+static void byte_buffer_free(struct byte_buffer *b) {
+    free(b->data);
+    memset(b, 0, sizeof(*b));
+}
+
+static int byte_buffer_append(struct byte_buffer *b, const void *data,
+                              size_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    if (b->off > 0 && b->off == b->len) {
+        b->len = 0;
+        b->off = 0;
+    }
+    size_t have = b->len - b->off;
+    if (len > MAX_BUFFERED - have) {
+        return -1;
+    }
+    if (b->off > 0) {
+        memmove(b->data, b->data + b->off, have);
+        b->len = have;
+        b->off = 0;
+    }
+    if (b->len + len > MAX_BUFFERED) {
+        return -1;
+    }
+    unsigned char *grown = realloc(b->data, b->len + len);
+    if (grown == NULL) {
+        return -1;
+    }
+    b->data = grown;
+    memcpy(b->data + b->len, data, len);
+    b->len += len;
+    return 0;
+}
+
+/* 1: drained, 0: would block, -1: error. */
+static int byte_buffer_flush(int fd, struct byte_buffer *b) {
+    while (b->off < b->len) {
+        ssize_t n = write(fd, b->data + b->off, b->len - b->off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return 0;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return 0;
+        }
+        b->off += (size_t)n;
+    }
+    b->off = 0;
+    b->len = 0;
+    return 1;
+}
+
+static int set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+/* Reap a child without letting a stop or a signal escape the loop:
+ * waitpid returns EINTR for handled signals. */
+static int wait_child(pid_t pid, int *status) {
+    while (waitpid(pid, status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -296,33 +466,41 @@ static void kill_child(pid_t pid) {
 }
 
 /*
- * Run one channel: parse the request frame, fork the command, relay
- * both streams, report the exit. The socket is the lifeline: a hangup
- * kills the command and ends the channel.
+ * Run one exec channel: parse the request frame, fork the command,
+ * relay both streams, report the exit. The socket is the lifeline: a
+ * hangup closes stdin; a failed output write or a timeout kills the
+ * command. Incoming STDIN frames feed the child until EOF or exit.
  */
-static void run_channel(int fd, uint8_t kind, uint32_t channel,
-                        const unsigned char *payload, uint32_t len) {
+static void run_exec(int fd, uint32_t channel, const unsigned char *payload,
+                     uint32_t len) {
     struct exec_request req;
-    if (kind != FRAME_EXEC) {
-        fail_channel(fd, channel, "expected an EXEC frame");
-        return;
-    }
     if (parse_request(payload, len, &req) != 0) {
         fail_channel(fd, channel, "malformed EXEC frame");
         return;
     }
 
+    int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
-    if (pipe(out_pipe) != 0) {
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        close_fd(&in_pipe[0]);
+        close_fd(&in_pipe[1]);
+        close_fd(&out_pipe[0]);
+        close_fd(&out_pipe[1]);
+        close_fd(&err_pipe[0]);
+        close_fd(&err_pipe[1]);
         fail_channel(fd, channel, "cannot create pipes");
         free_request(&req);
         return;
     }
-    if (pipe(err_pipe) != 0) {
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        fail_channel(fd, channel, "cannot create pipes");
+    if (set_nonblocking(in_pipe[1]) != 0) {
+        close_fd(&in_pipe[0]);
+        close_fd(&in_pipe[1]);
+        close_fd(&out_pipe[0]);
+        close_fd(&out_pipe[1]);
+        close_fd(&err_pipe[0]);
+        close_fd(&err_pipe[1]);
+        fail_channel(fd, channel, "cannot set up stdin");
         free_request(&req);
         return;
     }
@@ -336,15 +514,11 @@ static void run_channel(int fd, uint8_t kind, uint32_t channel,
         /* The helper ignores SIGPIPE (a dropped host must not kill it);
          * the command gets the normal disposition back. */
         signal(SIGPIPE, SIG_DFL);
-        int null_fd = open("/dev/null", O_RDONLY);
-        if (null_fd >= 0) {
-            dup2(null_fd, STDIN_FILENO);
-            if (null_fd != STDIN_FILENO) {
-                close(null_fd);
-            }
-        }
+        dup2(in_pipe[0], STDIN_FILENO);
         dup2(out_pipe[1], STDOUT_FILENO);
         dup2(err_pipe[1], STDERR_FILENO);
+        close(in_pipe[0]);
+        close(in_pipe[1]);
         close(out_pipe[0]);
         close(out_pipe[1]);
         close(err_pipe[0]);
@@ -358,50 +532,70 @@ static void run_channel(int fd, uint8_t kind, uint32_t channel,
         _exit(errno == ENOENT ? 127 : 126);
     }
     if (pid < 0) {
+        close_fd(&in_pipe[0]);
+        close_fd(&in_pipe[1]);
+        close_fd(&out_pipe[0]);
+        close_fd(&out_pipe[1]);
+        close_fd(&err_pipe[0]);
+        close_fd(&err_pipe[1]);
         fail_channel(fd, channel, "cannot fork the command");
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
         free_request(&req);
         return;
     }
     setpgid(pid, pid);
-    close(out_pipe[1]);
-    close(err_pipe[1]);
+    close_fd(&in_pipe[0]);
+    close_fd(&out_pipe[1]);
+    close_fd(&err_pipe[1]);
 
+    int in_fd = in_pipe[1];
     int out_fd = out_pipe[0];
     int err_fd = err_pipe[0];
+    int stdin_open = 1;
+    int control_open = 1;
+    int control_eof = 0;
     int timed_out = 0;
     int dropped = 0;
     int status = 0;
     int reaped = 0;
     int64_t deadline = 0;
+    struct frame_reader reader;
+    struct byte_buffer stdin_buf;
+    memset(&reader, 0, sizeof(reader));
+    memset(&stdin_buf, 0, sizeof(stdin_buf));
     if (req.timeout_ms > 0) {
         deadline = now_ms() + (int64_t)req.timeout_ms;
     }
 
     while (!dropped) {
-        struct pollfd fds[3];
-        nfds_t nfds = 0;
-        fds[nfds].fd = fd;
-        fds[nfds].events = POLLIN | POLLRDHUP;
-        fds[nfds].revents = 0;
-        nfds++;
-        if (out_fd >= 0) {
-            fds[nfds].fd = out_fd;
-            fds[nfds].events = POLLIN;
-            fds[nfds].revents = 0;
-            nfds++;
-        }
-        if (err_fd >= 0) {
-            fds[nfds].fd = err_fd;
-            fds[nfds].events = POLLIN;
-            fds[nfds].revents = 0;
-            nfds++;
+        /* The child can close its output and keep reading stdin; only
+         * a reaped child means the channel is over. */
+        if (out_fd < 0 && err_fd < 0) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) {
+                reaped = 1;
+                break;
+            }
+            if (w < 0 && errno != EINTR) {
+                dropped = 1;
+                break;
+            }
         }
 
-        int wait_ms = -1;
+        struct pollfd fds[4];
+        fds[0].fd = control_open ? fd : -1;
+        fds[0].events = POLLIN | POLLRDHUP;
+        fds[0].revents = 0;
+        fds[1].fd = out_fd;
+        fds[1].events = POLLIN;
+        fds[1].revents = 0;
+        fds[2].fd = err_fd;
+        fds[2].events = POLLIN;
+        fds[2].revents = 0;
+        fds[3].fd = (stdin_open && stdin_buf.off < stdin_buf.len) ? in_fd : -1;
+        fds[3].events = POLLOUT;
+        fds[3].revents = 0;
+
+        int wait_ms = (out_fd < 0 && err_fd < 0) ? 100 : -1;
         if (deadline != 0) {
             int64_t left = deadline - now_ms();
             if (left <= 0) {
@@ -418,10 +612,12 @@ static void run_channel(int fd, uint8_t kind, uint32_t channel,
                 }
                 break;
             }
-            wait_ms = (int)left;
+            if (wait_ms < 0 || left < wait_ms) {
+                wait_ms = (int)left;
+            }
         }
 
-        int rc = poll(fds, nfds, wait_ms);
+        int rc = poll(fds, 4, wait_ms);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -433,62 +629,80 @@ static void run_channel(int fd, uint8_t kind, uint32_t channel,
             continue;
         }
 
-        if ((fds[0].revents & (POLLHUP | POLLERR | POLLRDHUP)) != 0) {
-            dropped = 1;
-            break;
-        }
-        /* The protocol has no host-to-guest frames after EXEC. Read
-         * and discard anything the peer sends so the socket does not
-         * spin; output is one-way after the request. */
-        if ((fds[0].revents & POLLIN) != 0) {
-            unsigned char sink[256];
-            ssize_t ignored = read(fd, sink, sizeof(sink));
-            (void)ignored;
-        }
-
-        nfds_t at = 1;
-        if (out_fd >= 0) {
-            if ((fds[at].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-                unsigned char buf[MAX_OUTPUT];
-                ssize_t n = read(out_fd, buf, sizeof(buf));
-                if (n > 0) {
-                    if (write_frame(fd, FRAME_STDOUT, channel, buf,
-                                    (uint32_t)n) != 0) {
-                        dropped = 1;
-                        break;
-                    }
-                } else if (n == 0 ||
-                           (errno != EINTR && errno != EAGAIN)) {
-                    close_fd(&out_fd);
-                }
-            }
-            at++;
-        }
-        if (err_fd >= 0) {
-            if ((fds[at].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-                unsigned char buf[MAX_OUTPUT];
-                ssize_t n = read(err_fd, buf, sizeof(buf));
-                if (n > 0) {
-                    if (write_frame(fd, FRAME_STDERR, channel, buf,
-                                    (uint32_t)n) != 0) {
-                        dropped = 1;
-                        break;
-                    }
-                } else if (n == 0 ||
-                           (errno != EINTR && errno != EAGAIN)) {
-                    close_fd(&err_fd);
-                }
-            }
-        }
-
-        if (out_fd < 0 && err_fd < 0) {
-            while (waitpid(pid, &status, 0) < 0) {
-                if (errno != EINTR) {
+        if (control_open &&
+            (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)) != 0) {
+            for (;;) {
+                int state = frame_reader_read(&reader, fd);
+                if (state == 0) {
+                    control_eof = 1;
+                    control_open = 0;
                     break;
                 }
+                if (state < 0) {
+                    dropped = 1;
+                    break;
+                }
+                if (state == 1) {
+                    break;
+                }
+                if (reader.kind == FRAME_STDIN) {
+                    if (reader.payload_len > MAX_DATA ||
+                        byte_buffer_append(&stdin_buf, reader.payload,
+                                           reader.payload_len) != 0) {
+                        frame_reader_reset(&reader);
+                        dropped = 1;
+                        break;
+                    }
+                }
+                frame_reader_reset(&reader);
             }
-            reaped = 1;
-            break;
+            if (dropped) {
+                break;
+            }
+        }
+
+        if (fds[3].fd >= 0 &&
+            (fds[3].revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            if ((fds[3].revents & POLLOUT) != 0 &&
+                byte_buffer_flush(in_fd, &stdin_buf) < 0) {
+                close_fd(&in_fd);
+                stdin_open = 0;
+            }
+            if ((fds[3].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                close_fd(&in_fd);
+                stdin_open = 0;
+            }
+        }
+        if (control_eof && stdin_open && stdin_buf.off == stdin_buf.len) {
+            close_fd(&in_fd);
+            stdin_open = 0;
+        }
+
+        if (out_fd >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            unsigned char buf[MAX_OUTPUT];
+            ssize_t n = read(out_fd, buf, sizeof(buf));
+            if (n > 0) {
+                if (write_frame(fd, FRAME_STDOUT, channel, buf,
+                                (uint32_t)n) != 0) {
+                    dropped = 1;
+                    break;
+                }
+            } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+                close_fd(&out_fd);
+            }
+        }
+        if (err_fd >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            unsigned char buf[MAX_OUTPUT];
+            ssize_t n = read(err_fd, buf, sizeof(buf));
+            if (n > 0) {
+                if (write_frame(fd, FRAME_STDERR, channel, buf,
+                                (uint32_t)n) != 0) {
+                    dropped = 1;
+                    break;
+                }
+            } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+                close_fd(&err_fd);
+            }
         }
     }
 
@@ -497,14 +711,13 @@ static void run_channel(int fd, uint8_t kind, uint32_t channel,
         reaped = 1;
     }
     if (!reaped) {
-        while (waitpid(pid, &status, 0) < 0) {
-            if (errno != EINTR) {
-                break;
-            }
-        }
+        wait_child(pid, &status);
     }
+    close_fd(&in_fd);
     close_fd(&out_fd);
     close_fd(&err_fd);
+    frame_reader_reset(&reader);
+    byte_buffer_free(&stdin_buf);
 
     if (dropped) {
         free_request(&req);
@@ -533,6 +746,20 @@ static void run_channel(int fd, uint8_t kind, uint32_t channel,
     put_be32(exit_payload, (uint32_t)code);
     write_frame(fd, FRAME_EXIT, channel, exit_payload, 4);
     free_request(&req);
+}
+
+/*
+ * Dispatch one connection by its first frame. One connection carries
+ * exactly one operation; the kind decides how the rest of the stream
+ * is interpreted.
+ */
+static void run_channel(int fd, uint8_t kind, uint32_t channel,
+                        const unsigned char *payload, uint32_t len) {
+    if (kind == FRAME_EXEC) {
+        run_exec(fd, channel, payload, len);
+    } else {
+        fail_channel(fd, channel, "expected an EXEC frame");
+    }
 }
 
 int main(int argc, char **argv) {
