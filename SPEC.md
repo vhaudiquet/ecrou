@@ -114,7 +114,11 @@ its standard input; a clean socket EOF closes that pipe. The command's
 stdout and stderr return as frames tagged with the channel id, followed
 by its exit code on that channel. Several
 channels run at once; a connection dropped before the exit frame kills
-the process group that channel started. The machine's own status is not
+the process group that channel started. A PTY_OPEN channel runs the
+command on a pseudo-terminal: output returns as PTY_DATA, input still
+uses STDIN, PTY_RESIZE changes the window size, and EXIT carries the
+code. It has no timeout, and a control hangup closes the master, which
+hangs up the foreground group. The machine's own status is not
 the command's: channels come and go while the helper keeps waiting. No
 registry, name, or state file exists - the parent spawned the process,
 so it knows the path, and the machine dies with the process. The helper
@@ -128,8 +132,11 @@ Wire format: every integer is big-endian; a frame is `u32 payload_len |
 u8 kind | u32 channel | payload`; the EXEC payload is `u32 argc,
 {u32 len, bytes}*, u32 cwd_len, bytes, u32 envc, {u32 len, bytes}*,
 u32 timeout_ms`; kind 1 is EXEC, 2 stdout, 3 stderr, 4 exit (i32), 5
-error text, 6 stdin (raw bytes, at most 32 KiB). `ecrou::control` is the
-host-side codec.
+error text, 6 stdin (raw bytes, at most 32 KiB), 7 PTY_OPEN, 8
+PTY_RESIZE (u16 cols, u16 rows), 9 PTY_DATA (raw bytes, at most 32
+KiB). The PTY_OPEN payload is the EXEC payload without the timeout,
+with u16 cols and u16 rows appended. `ecrou::control` is the host-side
+codec.
 
 Ephemeral rootfs, durable workspace. The base system is a scratch copy
 of the image; it exists only for the run and dies with it. Persistence

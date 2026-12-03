@@ -27,16 +27,20 @@
 #include <fcntl.h>
 #include <linux/vm_sockets.h>
 #include <poll.h>
+#include <pty.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <termios.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <utmp.h>
 
 #define FRAME_EXEC 1
 #define FRAME_STDOUT 2
@@ -44,6 +48,9 @@
 #define FRAME_EXIT 4
 #define FRAME_ERROR 5
 #define FRAME_STDIN 6
+#define FRAME_PTY_OPEN 7
+#define FRAME_PTY_RESIZE 8
+#define FRAME_PTY_DATA 9
 
 #define FRAME_HEADER 9u
 #define MAX_FRAME (1024u * 1024u)
@@ -58,6 +65,18 @@ struct exec_request {
     char *cwd;
     uint32_t timeout_ms;
 };
+
+struct pty_request {
+    char **argv;
+    char **envp;
+    char *cwd;
+    uint16_t cols;
+    uint16_t rows;
+};
+
+static uint16_t be16(const unsigned char *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
 
 static uint32_t be32(const unsigned char *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
@@ -334,23 +353,36 @@ static void free_strings(char **items, uint32_t count) {
     free(items);
 }
 
+static void free_command(char ***argvp, char **cwdp, char ***envpp) {
+    if (*argvp != NULL) {
+        uint32_t count = 0;
+        while ((*argvp)[count] != NULL) {
+            count++;
+        }
+        free_strings(*argvp, count);
+        *argvp = NULL;
+    }
+    if (*envpp != NULL) {
+        uint32_t count = 0;
+        while ((*envpp)[count] != NULL) {
+            count++;
+        }
+        free_strings(*envpp, count);
+        *envpp = NULL;
+    }
+    free(*cwdp);
+    *cwdp = NULL;
+}
+
 static void free_request(struct exec_request *req) {
-    if (req->argv != NULL) {
-        uint32_t count = 0;
-        while (req->argv[count] != NULL) {
-            count++;
-        }
-        free_strings(req->argv, count);
-    }
-    if (req->envp != NULL) {
-        uint32_t count = 0;
-        while (req->envp[count] != NULL) {
-            count++;
-        }
-        free_strings(req->envp, count);
-    }
-    free(req->cwd);
-    memset(req, 0, sizeof(*req));
+    free_command(&req->argv, &req->cwd, &req->envp);
+    req->timeout_ms = 0;
+}
+
+static void free_pty_request(struct pty_request *req) {
+    free_command(&req->argv, &req->cwd, &req->envp);
+    req->cols = 0;
+    req->rows = 0;
 }
 
 /* Copy the next length-prefixed string out of a request payload. */
@@ -392,43 +424,60 @@ static int take_count(const unsigned char *buf, uint32_t len, uint32_t *off,
     return 0;
 }
 
-static int parse_request(const unsigned char *buf, uint32_t len,
-                         struct exec_request *req) {
-    uint32_t off = 0;
+/* Parse the argv, cwd, and env shared by EXEC and PTY_OPEN. */
+static int parse_command(const unsigned char *buf, uint32_t len, uint32_t *off,
+                         char ***argvp, char **cwdp, char ***envpp) {
     uint32_t argc = 0;
-    memset(req, 0, sizeof(*req));
-    if (take_count(buf, len, &off, &argc, MAX_ARGS) != 0 || argc == 0) {
+    if (take_count(buf, len, off, &argc, MAX_ARGS) != 0 || argc == 0) {
         return -1;
     }
-    req->argv = calloc((size_t)argc + 1, sizeof(char *));
-    if (req->argv == NULL) {
+    char **argv = calloc((size_t)argc + 1, sizeof(char *));
+    if (argv == NULL) {
         return -1;
     }
     for (uint32_t i = 0; i < argc; i++) {
-        if (take_string(buf, len, &off, &req->argv[i]) != 0) {
-            free_request(req);
+        if (take_string(buf, len, off, &argv[i]) != 0) {
+            free_strings(argv, argc);
             return -1;
         }
     }
-    if (take_string(buf, len, &off, &req->cwd) != 0) {
-        free_request(req);
+    char *cwd = NULL;
+    if (take_string(buf, len, off, &cwd) != 0) {
+        free_strings(argv, argc);
         return -1;
     }
     uint32_t envc = 0;
-    if (take_count(buf, len, &off, &envc, MAX_ARGS) != 0) {
-        free_request(req);
+    if (take_count(buf, len, off, &envc, MAX_ARGS) != 0) {
+        free(cwd);
+        free_strings(argv, argc);
         return -1;
     }
-    req->envp = calloc((size_t)envc + 1, sizeof(char *));
-    if (req->envp == NULL) {
-        free_request(req);
+    char **envp = calloc((size_t)envc + 1, sizeof(char *));
+    if (envp == NULL) {
+        free(cwd);
+        free_strings(argv, argc);
         return -1;
     }
     for (uint32_t i = 0; i < envc; i++) {
-        if (take_string(buf, len, &off, &req->envp[i]) != 0) {
-            free_request(req);
+        if (take_string(buf, len, off, &envp[i]) != 0) {
+            free_strings(envp, envc);
+            free(cwd);
+            free_strings(argv, argc);
             return -1;
         }
+    }
+    *argvp = argv;
+    *cwdp = cwd;
+    *envpp = envp;
+    return 0;
+}
+
+static int parse_request(const unsigned char *buf, uint32_t len,
+                         struct exec_request *req) {
+    uint32_t off = 0;
+    memset(req, 0, sizeof(*req));
+    if (parse_command(buf, len, &off, &req->argv, &req->cwd, &req->envp) != 0) {
+        return -1;
     }
     if (off > len || len - off < 4) {
         free_request(req);
@@ -438,6 +487,27 @@ static int parse_request(const unsigned char *buf, uint32_t len,
     off += 4;
     if (off != len) {
         free_request(req);
+        return -1;
+    }
+    return 0;
+}
+
+static int parse_pty_request(const unsigned char *buf, uint32_t len,
+                             struct pty_request *req) {
+    uint32_t off = 0;
+    memset(req, 0, sizeof(*req));
+    if (parse_command(buf, len, &off, &req->argv, &req->cwd, &req->envp) != 0) {
+        return -1;
+    }
+    if (off > len || len - off < 4) {
+        free_pty_request(req);
+        return -1;
+    }
+    req->cols = be16(buf + off);
+    req->rows = be16(buf + off + 2);
+    off += 4;
+    if (off != len) {
+        free_pty_request(req);
         return -1;
     }
     return 0;
@@ -748,6 +818,219 @@ static void run_exec(int fd, uint32_t channel, const unsigned char *payload,
     free_request(&req);
 }
 
+/* Wait up to `ms` for a child that already got its hangup. */
+static int wait_briefly(pid_t pid, int *status, int ms) {
+    int64_t deadline = now_ms() + ms;
+    for (;;) {
+        pid_t w = waitpid(pid, status, WNOHANG);
+        if (w == pid) {
+            return 1;
+        }
+        if (w < 0 && errno != EINTR) {
+            return -1;
+        }
+        if (now_ms() >= deadline) {
+            return 0;
+        }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 10 * 1000 * 1000;
+        nanosleep(&ts, NULL);
+    }
+}
+
+/*
+ * Run one pty channel: the terminal is one output stream, STDIN is
+ * keyboard input, and PTY_RESIZE changes the window size. A control
+ * hangup closes the master, which sends SIGHUP to the foreground
+ * group; a short grace period keeps the worker from parking in
+ * waitpid when the command ignores it.
+ */
+static void run_pty(int fd, uint32_t channel, const unsigned char *payload,
+                    uint32_t len) {
+    struct pty_request req;
+    if (parse_pty_request(payload, len, &req) != 0) {
+        fail_channel(fd, channel, "malformed PTY_OPEN frame");
+        return;
+    }
+
+    int master = -1;
+    int slave = -1;
+    if (openpty(&master, &slave, NULL, NULL, NULL) != 0) {
+        fail_channel(fd, channel, "cannot open a pseudo-terminal");
+        free_pty_request(&req);
+        return;
+    }
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_col = req.cols;
+    ws.ws_row = req.rows;
+    if (ioctl(slave, TIOCSWINSZ, &ws) != 0) {
+        close_fd(&master);
+        close_fd(&slave);
+        fail_channel(fd, channel, "cannot size the pseudo-terminal");
+        free_pty_request(&req);
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        close(master);
+        /* A new session with the slave as the controlling terminal. */
+        if (login_tty(slave) != 0) {
+            _exit(126);
+        }
+        if (req.cwd != NULL && req.cwd[0] != '\0') {
+            if (chdir(req.cwd) != 0) {
+                _exit(126);
+            }
+        }
+        execvpe(req.argv[0], req.argv, req.envp);
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+    if (pid < 0) {
+        close_fd(&master);
+        close_fd(&slave);
+        fail_channel(fd, channel, "cannot fork the command");
+        free_pty_request(&req);
+        return;
+    }
+    close_fd(&slave);
+    if (set_nonblocking(master) != 0) {
+        close_fd(&master);
+        kill_child(pid);
+        fail_channel(fd, channel, "cannot set up the pseudo-terminal");
+        free_pty_request(&req);
+        return;
+    }
+
+    int control_open = 1;
+    int master_open = 1;
+    int hung_up = 0;
+    int dropped = 0;
+    int status = 0;
+    struct frame_reader reader;
+    struct byte_buffer input;
+    memset(&reader, 0, sizeof(reader));
+    memset(&input, 0, sizeof(input));
+
+    while (control_open && master_open && !dropped) {
+        struct pollfd fds[2];
+        fds[0].fd = control_open ? fd : -1;
+        fds[0].events = POLLIN | POLLRDHUP;
+        fds[0].revents = 0;
+        fds[1].fd = master_open ? master : -1;
+        fds[1].events = POLLIN;
+        if (input.off < input.len) {
+            fds[1].events |= POLLOUT;
+        }
+        fds[1].revents = 0;
+
+        int rc = poll(fds, 2, -1);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            dropped = 1;
+            break;
+        }
+        if (rc == 0) {
+            continue;
+        }
+
+        if (control_open &&
+            (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLRDHUP)) != 0) {
+            for (;;) {
+                int state = frame_reader_read(&reader, fd);
+                if (state == 0) {
+                    control_open = 0;
+                    close_fd(&master);
+                    master_open = 0;
+                    if (wait_briefly(pid, &status, 250) != 1) {
+                        kill_child(pid);
+                    }
+                    hung_up = 1;
+                    break;
+                }
+                if (state < 0) {
+                    dropped = 1;
+                    break;
+                }
+                if (state == 1) {
+                    break;
+                }
+                if (reader.kind == FRAME_STDIN) {
+                    if (reader.payload_len > MAX_DATA ||
+                        byte_buffer_append(&input, reader.payload,
+                                           reader.payload_len) != 0) {
+                        frame_reader_reset(&reader);
+                        dropped = 1;
+                        break;
+                    }
+                } else if (reader.kind == FRAME_PTY_RESIZE &&
+                           reader.payload_len == 4) {
+                    struct winsize size;
+                    memset(&size, 0, sizeof(size));
+                    size.ws_col = be16(reader.payload);
+                    size.ws_row = be16(reader.payload + 2);
+                    ioctl(master, TIOCSWINSZ, &size);
+                }
+                frame_reader_reset(&reader);
+            }
+            if (dropped || hung_up) {
+                break;
+            }
+        }
+
+        if (fds[1].revents & POLLOUT) {
+            if (byte_buffer_flush(master, &input) < 0) {
+                dropped = 1;
+                break;
+            }
+        }
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            unsigned char buf[MAX_OUTPUT];
+            ssize_t n = read(master, buf, sizeof(buf));
+            if (n > 0) {
+                if (write_frame(fd, FRAME_PTY_DATA, channel, buf,
+                                (uint32_t)n) != 0) {
+                    dropped = 1;
+                    break;
+                }
+            } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
+                master_open = 0;
+                close_fd(&master);
+            }
+        }
+    }
+
+    if (dropped) {
+        close_fd(&master);
+        kill_child(pid);
+    }
+    frame_reader_reset(&reader);
+    byte_buffer_free(&input);
+    if (hung_up || dropped) {
+        free_pty_request(&req);
+        return;
+    }
+
+    close_fd(&master);
+    wait_child(pid, &status);
+    int32_t code = 126;
+    if (WIFEXITED(status)) {
+        code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        code = 128 + WTERMSIG(status);
+    }
+    unsigned char exit_payload[4];
+    put_be32(exit_payload, (uint32_t)code);
+    write_frame(fd, FRAME_EXIT, channel, exit_payload, 4);
+    free_pty_request(&req);
+}
+
 /*
  * Dispatch one connection by its first frame. One connection carries
  * exactly one operation; the kind decides how the rest of the stream
@@ -757,8 +1040,10 @@ static void run_channel(int fd, uint8_t kind, uint32_t channel,
                         const unsigned char *payload, uint32_t len) {
     if (kind == FRAME_EXEC) {
         run_exec(fd, channel, payload, len);
+    } else if (kind == FRAME_PTY_OPEN) {
+        run_pty(fd, channel, payload, len);
     } else {
-        fail_channel(fd, channel, "expected an EXEC frame");
+        fail_channel(fd, channel, "expected an EXEC or PTY_OPEN frame");
     }
 }
 

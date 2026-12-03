@@ -11,6 +11,12 @@
 //! clean socket EOF closes that input. A connection whose output can no
 //! longer be written kills the command.
 //!
+//! A PTY_OPEN frame starts a command on a pseudo-terminal instead: its
+//! output returns as [`FrameKind::PtyData`], input still arrives as
+//! [`FrameKind::Stdin`], and [`FrameKind::PtyResize`] changes the window
+//! size. A pty channel has no timeout; a control hangup closes the
+//! terminal and hangs up the command's process group.
+//!
 //! Every integer is big-endian. A frame is:
 //!
 //! ```text
@@ -71,6 +77,12 @@ pub enum FrameKind {
     Error = 5,
     /// Host to guest: raw standard input. One frame per 32 KiB chunk.
     Stdin = 6,
+    /// Host to guest: start a command on a pseudo-terminal.
+    PtyOpen = 7,
+    /// Host to guest: change the pseudo-terminal size.
+    PtyResize = 8,
+    /// Guest to host: a chunk of pseudo-terminal output.
+    PtyData = 9,
 }
 
 impl FrameKind {
@@ -82,6 +94,9 @@ impl FrameKind {
             4 => Ok(FrameKind::Exit),
             5 => Ok(FrameKind::Error),
             6 => Ok(FrameKind::Stdin),
+            7 => Ok(FrameKind::PtyOpen),
+            8 => Ok(FrameKind::PtyResize),
+            9 => Ok(FrameKind::PtyData),
             other => Err(invalid(format!("unknown control frame kind {other}"))),
         }
     }
@@ -119,6 +134,30 @@ impl Frame {
             )));
         }
         Ok(Frame::new(FrameKind::Stdin, channel, data.to_vec()))
+    }
+
+    /// A PTY_OPEN frame carrying `request` for `channel`.
+    pub fn pty_open(channel: u32, request: &PtyRequest) -> io::Result<Self> {
+        Ok(Frame::new(FrameKind::PtyOpen, channel, request.encode()?))
+    }
+
+    /// A PTY_RESIZE frame carrying the new size for `channel`.
+    pub fn pty_resize(channel: u32, cols: u16, rows: u16) -> Self {
+        let mut payload = Vec::with_capacity(4);
+        payload.extend_from_slice(&cols.to_be_bytes());
+        payload.extend_from_slice(&rows.to_be_bytes());
+        Frame::new(FrameKind::PtyResize, channel, payload)
+    }
+
+    /// A PTY_DATA frame carrying terminal output for `channel`.
+    pub fn pty_data(channel: u32, data: &[u8]) -> io::Result<Self> {
+        if data.len() > MAX_DATA {
+            return Err(invalid(format!(
+                "pty data frame is {} bytes, over the {MAX_DATA}-byte cap",
+                data.len()
+            )));
+        }
+        Ok(Frame::new(FrameKind::PtyData, channel, data.to_vec()))
     }
 
     /// An EXIT frame carrying `code` for `channel`.
@@ -235,6 +274,65 @@ impl ExecRequest {
     }
 }
 
+/// The body of a PTY_OPEN frame. `cwd` and `env` follow the EXEC
+/// request; the command has no timeout, and `cols`/`rows` are the
+/// initial terminal size.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PtyRequest {
+    pub argv: Vec<String>,
+    pub cwd: String,
+    pub env: Vec<String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl PtyRequest {
+    /// Encode the request payload. Fails on an empty argv (nothing to
+    /// exec) or a payload over the frame cap.
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        if self.argv.is_empty() {
+            return Err(invalid("a pty request needs a non-empty argv".to_string()));
+        }
+        let mut out = Vec::new();
+        put_strings(&mut out, &self.argv)?;
+        put_string(&mut out, &self.cwd)?;
+        put_strings(&mut out, &self.env)?;
+        out.extend_from_slice(&self.cols.to_be_bytes());
+        out.extend_from_slice(&self.rows.to_be_bytes());
+        if out.len() > MAX_FRAME {
+            return Err(invalid(format!(
+                "pty request is {} bytes, over the {MAX_FRAME}-byte frame cap",
+                out.len()
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Decode a PTY_OPEN payload, rejecting truncated fields, invalid
+    /// UTF-8, an empty argv, and trailing bytes.
+    pub fn decode(payload: &[u8]) -> io::Result<Self> {
+        let mut cursor = Cursor::new(payload);
+        let argv = cursor.strings()?;
+        if argv.is_empty() {
+            return Err(invalid("a pty request needs a non-empty argv".to_string()));
+        }
+        let cwd = cursor.string()?;
+        let env = cursor.strings()?;
+        let cols = cursor.u16()?;
+        let rows = cursor.u16()?;
+        if !cursor.done() {
+            return Err(invalid("trailing bytes after the pty request".to_string()));
+        }
+        Ok(PtyRequest {
+            argv,
+            cwd,
+            env,
+            cols,
+            rows,
+        })
+    }
+}
+
 fn put_strings(out: &mut Vec<u8>, items: &[String]) -> io::Result<()> {
     let count = u32::try_from(items.len())
         .map_err(|_| invalid("too many strings in an exec request".to_string()))?;
@@ -268,6 +366,15 @@ impl<'a> Cursor<'a> {
 
     fn done(&self) -> bool {
         self.at == self.buf.len()
+    }
+
+    fn u16(&mut self) -> io::Result<u16> {
+        let bytes = self
+            .buf
+            .get(self.at..self.at + 2)
+            .ok_or_else(|| invalid("truncated integer in a control request".to_string()))?;
+        self.at += 2;
+        Ok(u16::from_be_bytes(bytes.try_into().expect("two bytes")))
     }
 
     fn u32(&mut self) -> io::Result<u32> {
@@ -523,6 +630,41 @@ mod tests {
         let too_big = Frame::stdin(7, &vec![0u8; MAX_DATA + 1]).unwrap_err();
         assert!(too_big.to_string().contains("cap"), "{too_big}");
         assert!(Frame::stdin(7, &vec![0u8; MAX_DATA]).is_ok());
+    }
+
+    #[test]
+    fn pty_request_roundtrips_with_unicode_and_a_size() {
+        let req = PtyRequest {
+            argv: vec!["/bin/sh".to_string(), "-i".to_string()],
+            cwd: "/workspace".to_string(),
+            env: vec!["TERM=xterm-256color".to_string()],
+            cols: 120,
+            rows: 40,
+        };
+        let bytes = req.encode().unwrap();
+        assert_eq!(PtyRequest::decode(&bytes).unwrap(), req);
+
+        let frame = Frame::pty_open(3, &req).unwrap();
+        assert_eq!(frame.kind, FrameKind::PtyOpen);
+        let mut wire = Vec::new();
+        frame.write_to(&mut wire).unwrap();
+        assert_eq!(Frame::read_from(&mut wire.as_slice()).unwrap(), frame);
+    }
+
+    #[test]
+    fn pty_resize_and_data_frames_carry_their_payloads() {
+        let resize = Frame::pty_resize(4, 80, 24);
+        assert_eq!(resize.payload, vec![0, 80, 0, 24]);
+        let data = Frame::pty_data(4, b"prompt$ ").unwrap();
+        assert_eq!(data.kind, FrameKind::PtyData);
+        assert!(Frame::pty_data(4, &vec![0u8; MAX_DATA + 1]).is_err());
+    }
+
+    #[test]
+    fn an_empty_pty_argv_is_rejected_both_ways() {
+        assert!(PtyRequest::default().encode().is_err());
+        let payload = [0u8; 12];
+        assert!(PtyRequest::decode(&payload).is_err());
     }
 
     #[test]
