@@ -61,12 +61,15 @@ fn watch_parent_or_die() {
 /// Fork the machine process and enter the VM loop inside it. The
 /// child only touches libkrun configuration before entering the VM
 /// loop, which never returns: a normal payload exit ends the child
-/// through the VMM's own exit.
+/// through the VMM's own exit. `private_umask` pins the child's umask
+/// to 077 before libkrun creates any socket, so a control socket binds
+/// 0700 instead of inheriting the caller's looser umask.
 pub(crate) fn spawn_machine(
     krun: &Krun,
     ctx: u32,
     console_path: &Path,
     interactive: bool,
+    private_umask: bool,
 ) -> Result<libc::pid_t> {
     let child = unsafe { libc::fork() };
     if child == 0 {
@@ -95,6 +98,13 @@ pub(crate) fn spawn_machine(
         }
         #[cfg(target_os = "macos")]
         watch_parent_or_die();
+        if private_umask {
+            // Safety: umask is a plain process attribute; the child
+            // owns its copy after fork.
+            unsafe {
+                libc::umask(0o077);
+            }
+        }
         // Headless only: unwire the console input (with a tty on
         // fd 0 libkrun puts that terminal into raw mode, which
         // fights whoever owns it, and stops a background caller

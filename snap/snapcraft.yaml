@@ -62,7 +62,10 @@ parts:
     source: .
     rust-channel: "1.98.1"
     rust-path: [crates/ecrou-cli]
-    build-packages: [cmake, perl]
+    # build-essential supplies the cc the build script uses to compile
+    # the guest control helper (a static Linux binary embedded in the
+    # library); the rest are the crate's own build inputs.
+    build-packages: [build-essential, cmake, perl]
     # mkfs.ext4 builds the cache image and debugfs provisions it; both
     # ship in e2fsprogs and run as child processes of the binary.
     # Populating from a tarball is dlopen("libarchive.so.13") at

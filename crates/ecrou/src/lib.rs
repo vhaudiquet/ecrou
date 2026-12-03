@@ -5,8 +5,10 @@
 //! builds the ext4 image the machine boots, and runs it as a one-shot
 //! microVM: one command runs as the machine's only workload, its stdio
 //! streams through, its exit code comes back, and the machine is thrown
-//! away. The rootfs crosses as a raw image on a virtio-blk disk, the
-//! workspace as explicit virtiofs shares the consumer names.
+//! away. A run can instead serve a host Unix socket whose channels
+//! exec commands in a long-lived machine ([`control`]). The rootfs
+//! crosses as a raw image on a virtio-blk disk, the workspace as
+//! explicit virtiofs shares the consumer names.
 //!
 //! The founding rule: the host process never mounts a filesystem and
 //! never enters a namespace. Every boundary crossing is a file or a
@@ -32,6 +34,7 @@
 //! to prepare a rootfs, then [`run`] to boot it.
 
 pub mod cache;
+pub mod control;
 pub mod distro;
 pub mod download;
 pub mod error;

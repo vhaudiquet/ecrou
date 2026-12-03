@@ -10,7 +10,9 @@ current code lives with the code.
 
 Resolve an image reference, boot it as a one-shot microVM on libkrun,
 run one command with live stdio, propagate its exit code, keep
-whatever crossed a share, throw the machine away.
+whatever crossed a share, throw the machine away. A control mode runs
+the same machine as a server: exec requests arrive over a host Unix
+socket, several at once, while the machine stays up.
 
 The split is library-first and enforced by the dependency edges: the
 library links no clap and no rendering crate, and never writes to the
@@ -68,7 +70,9 @@ Everything the host process may do, and nothing else:
 
 - fs: read, write, stat, rename, unlink, mkdir, fallocate under the
   cache directory and the share roots it was given, plus the scratch
-  directory holding the run's image copy
+  directory holding the run's image copy, plus the control socket's
+  parent directory (the engine binds the socket there; the run removes
+  a stale socket first)
 - exec: itself; libraries via `dlopen` (`libkrun.so.1`, libkrunfw);
   e2fsprogs helpers (`mkfs.ext4`, `debugfs`) as child processes, and
   `cp` for the per-run image copy
@@ -91,9 +95,38 @@ allowlist denies goes on a snapd issue, never into a workaround.
 
 One-shot machines. `ecrou run IMAGE -- CMD` prepares a rootfs, boots
 one VM whose payload is CMD, streams its stdio, and exits with CMD's
-code when the machine powers off. There is no exec into a running
-machine: no engine in the family has that API, and per-command boots
-are the shape. A guest agent and long-lived machines are a Later row.
+code when the machine powers off. Without `--control` there is no exec
+into a running machine: no engine in the family has that API, and
+per-command boots are the shape.
+
+**Control channels.** `ecrou run --control PATH IMAGE` replaces the
+payload with a control server. The parent chooses `PATH` in its own
+runtime directory; the machine child pins umask 077 before the engine
+starts, so the engine's `bind` creates the Unix socket 0700. The engine
+accepts connections there and bridges each one to the reserved vsock
+port (60417) in the guest, where the init's helper listens. The
+guest-originated direction is closed by the engine (EACCES), so the
+channel is host to guest only.
+
+Each connection is one channel carrying one EXEC frame: argv, cwd, env,
+and a timeout. The command's stdout and stderr return as frames tagged
+with the channel id, followed by its exit code on that channel. Several
+channels run at once; a connection dropped before the exit frame kills
+the process group that channel started. The machine's own status is not
+the command's: channels come and go while the helper keeps waiting. No
+registry, name, or state file exists - the parent spawned the process,
+so it knows the path, and the machine dies with the process. The helper
+is provisioned into the image beside the init (a static Linux binary,
+no image-side dependency), not started as a host service. Control mode
+is Linux-only: the helper is compiled natively at build time, and a
+macOS host has no Linux cross toolchain, so the run refuses rather than
+provisioning an unexecutable file.
+
+Wire format: every integer is big-endian; a frame is `u32 payload_len |
+u8 kind | u32 channel | payload`; the EXEC payload is `u32 argc,
+{u32 len, bytes}*, u32 cwd_len, bytes, u32 envc, {u32 len, bytes}*,
+u32 timeout_ms`; kind 1 is EXEC, 2 stdout, 3 stderr, 4 exit (i32), 5
+error text. `ecrou::control` is the host-side codec.
 
 Ephemeral rootfs, durable workspace. The base system is a scratch copy
 of the image; it exists only for the run and dies with it. Persistence
@@ -196,12 +229,12 @@ never crosses the proxy); DNS is proxied with the rest. Known upstream
 limitation: per-stream throughput in this generation of the ln driver
 is tens of KB/s against a CDN, TLS included; workable, not fast, and
 worth re-measuring on every engine update. No tap, no bridges, ever:
-they need host setup the budget cannot afford. Port publishing is how
-a later in-guest agent serves the host (Later).
+they need host setup the budget cannot afford. Port publishing remains
+how a guest service would reach the host (Later).
 
 **Memory and CPUs.** Default 1G and all logical CPUs; `-m` overrides.
-Each command gets its own machine, and agent consumers run several
-concurrently.
+Without control, each command gets its own machine; a control consumer
+runs several machines concurrently and many channels inside each.
 
 ## Trust model
 
@@ -283,6 +316,13 @@ stop:
   standing re-measurement of the ln driver's throughput. First data
   point: 24 s end to end, boot and apt included, cache-warm (snap
   0.1.0 engine, October 2026).
+
+- **T9, control channel.** `--control PATH` binds a socket at mode
+  0700. A channel runs its argv in the requested cwd and env, returns
+  tagged stdout and stderr, and reports the command's code without
+  ending the machine; two channels overlap; closing a channel during a
+  command leaves its child unable to write through a share. The machine
+  outlives every channel and dies with the parent.
 
 ## macOS
 
@@ -389,8 +429,6 @@ build is deleted.
 - **Shared read-only rootfs.** Serve the cache image directly, ro,
   with a guest-side overlay for writes: no copy per run. The
   copy-and-throw-away v1 posture graduates into this.
-- **Guest agent, long-lived machines.** Exec without a boot; the shape
-  to grow into when per-command VMs stop being right.
 - **A build story for hosts that cannot build.** Provision was cut
   from 0.1: a runtime that also builds images is two products, and
   the OCI ecosystem already builds images — CI, digests, scanning.

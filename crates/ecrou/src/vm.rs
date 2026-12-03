@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Context};
 
 use crate::cache::RootfsCache;
+use crate::control;
 use crate::guest::{self, GuestShare};
 use crate::krun::{self, Krun};
 use crate::progress::Progress;
@@ -64,6 +65,15 @@ pub struct RunOptions {
     /// writes them and are simply there when `run` returns. A boot
     /// failure leaves them absent.
     pub capture: Option<std::path::PathBuf>,
+    /// When set, the machine serves a control channel instead of
+    /// running one command: the engine creates a Unix socket at this
+    /// path (0700) and bridges each host connection to the guest's
+    /// reserved vsock port, where the init's helper runs the request
+    /// and streams its output back. The path must sit in an existing
+    /// directory; a stale socket there is replaced, anything else is
+    /// refused. Incompatible with a payload `command`, `tty`, and
+    /// `capture`.
+    pub control: Option<std::path::PathBuf>,
 }
 
 /// How much of the engine's own logging reaches stderr. The engine
@@ -97,8 +107,45 @@ impl Default for RunOptions {
             log_level: LogLevel::Normal,
             no_cache: false,
             capture: None,
+            control: None,
         }
     }
+}
+
+/// Reject control-mode combinations before any machine exists. The
+/// control helper replaces the payload, so a command, a payload tty,
+/// the capture files, and a fixed workdir all have no meaning; a build
+/// without the embedded Linux helper cannot serve the channel at all.
+fn validate_control(options: &RunOptions) -> Result<()> {
+    if options.control.is_none() {
+        return Ok(());
+    }
+    if !options.command.is_empty() {
+        return Err(Error::Other(anyhow!(
+            "a control machine takes no payload command; exec requests arrive on the channel"
+        )));
+    }
+    if options.tty {
+        return Err(Error::Other(anyhow!(
+            "a control machine has no payload console; drop --tty"
+        )));
+    }
+    if options.capture.is_some() {
+        return Err(Error::Other(anyhow!(
+            "a control machine returns output on the channel; drop --capture"
+        )));
+    }
+    if options.workdir != "/" {
+        return Err(Error::Other(anyhow!(
+            "each control request carries its own cwd; drop --workdir"
+        )));
+    }
+    if !control::agent_available() {
+        return Err(Error::Other(anyhow!(
+            "this build carries no guest control helper; control channels need a native Linux build"
+        )));
+    }
+    Ok(())
 }
 
 /// Run one machine to completion and return the payload's exit code.
@@ -129,6 +176,7 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     if options.image.is_empty() {
         return Err(Error::Other(anyhow!("no image given")));
     }
+    validate_control(options)?;
     // Interactive modes put the console on this process's own stdio;
     // a tty run additionally demands a real terminal, before any
     // machine exists to fail halfway into it.
@@ -170,6 +218,10 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
         .map_err(Error::Other)?;
     let state = rootfs.dir().to_path_buf();
     let image = rootfs.image();
+    let control_path = options.control.as_deref();
+    if let Some(path) = control_path {
+        control::prepare_socket_path(path).map_err(|err| Error::Other(err.into()))?;
+    }
     let share_pairs = collect_shares(&state, options, capture_share).map_err(Error::Other)?;
     let shares = share_pairs
         .iter()
@@ -198,16 +250,25 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     } else {
         guest::GuestStdio::Console
     };
-    let script = guest::init_script(
-        &shares,
-        &payload,
-        &options.workdir,
-        &hostname,
-        stdio,
-        capture.as_ref(),
-    );
+    let script = if control_path.is_some() {
+        guest::control_init_script(&shares, &hostname)
+    } else {
+        guest::init_script(
+            &shares,
+            &payload,
+            &options.workdir,
+            &hostname,
+            stdio,
+            capture.as_ref(),
+        )
+    };
     std::fs::write(&init_path, script)
         .with_context(|| format!("writing {}", init_path.display()))?;
+    let control_agent = if control_path.is_some() {
+        Some(control::stage_agent(&state).map_err(|err| Error::Other(err.into()))?)
+    } else {
+        None
+    };
 
     // Per-run surgery on the image copy: the init at its fixed guest
     // path, the host resolver over whatever the image shipped, and a
@@ -218,6 +279,10 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     let mut unlinks = vec![guest::EXIT_FILE];
     let mut provisioned: Vec<(&std::path::Path, &str, u32)> =
         vec![(&init_path, "/ecrou-init", 0o755)];
+    if let Some(agent) = &control_agent {
+        unlinks.push(guest::CONTROL_BIN);
+        provisioned.push((agent, guest::CONTROL_BIN, 0o755));
+    }
     let host_resolv = state.join("resolv.conf");
     if let Some(resolv) = crate::cache::host_resolver_content() {
         std::fs::write(&host_resolv, resolv)
@@ -246,6 +311,9 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     // Explicit vsock with AF_INET hijacked: the implicit heuristics
     // mode proxies fine for plain HTTP but starves TLS.
     krun.add_vsock(ctx, 0b1)?;
+    if let Some(path) = control_path {
+        krun.add_vsock_port(ctx, guest::CONTROL_PORT, path, true)?;
+    }
     // The blob chdirs from KRUN_WORKDIR before exec; the script's cd
     // stays as the fallback path.
     if !options.workdir.is_empty() && options.workdir != "/" {
@@ -285,7 +353,13 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     // Fork with no other threads alive: the child only touches libkrun
     // configuration before entering the VM loop, which never returns (a
     // normal payload exit ends the child through the VMM's own exit).
-    let child = crate::supervise::spawn_machine(&krun, ctx, &console_path, interactive)?;
+    let child = crate::supervise::spawn_machine(
+        &krun,
+        ctx,
+        &console_path,
+        interactive,
+        control_path.is_some(),
+    )?;
 
     // The control file lives inside the image now; the arbitration
     // read is a debugfs cat after the machine has exited.
@@ -310,6 +384,9 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
         crate::supervise::kill_machine(child);
     }
     tty_restore.restore();
+    if let Some(path) = control_path {
+        control::remove_socket(path);
+    }
     result
 }
 
@@ -372,12 +449,17 @@ fn collect_shares(
 /// reserved path, inside one, or containing one (a share at `/`
 /// shadows everything) are all refused.
 fn reject_reserved_namespace(target: &str) -> anyhow::Result<()> {
-    let reserved = [crate::guest::CAPTURE_DIR, crate::guest::EXIT_FILE];
+    let reserved = [
+        crate::guest::CAPTURE_DIR,
+        crate::guest::EXIT_FILE,
+        crate::guest::CONTROL_BIN,
+    ];
     if target == "/" {
         return Err(anyhow!(
-            "share target / is reserved by ecrou: it would shadow {} and {}",
+            "share target / is reserved by ecrou: it would shadow {}, {}, and {}",
             crate::guest::CAPTURE_DIR,
-            crate::guest::EXIT_FILE
+            crate::guest::EXIT_FILE,
+            crate::guest::CONTROL_BIN
         ));
     }
     for path in reserved {
@@ -602,6 +684,43 @@ mod tests {
         assert!(parse_memory_mib("").is_err());
         assert!(parse_memory_mib("lots").is_err());
         assert!(parse_memory_mib("9999999G").is_err());
+    }
+
+    #[test]
+    fn control_rejects_payload_only_options() {
+        let base = RunOptions {
+            control: Some(std::path::PathBuf::from("/tmp/ecrou.sock")),
+            ..RunOptions::default()
+        };
+        assert!(validate_control(&base).is_ok() || !control::agent_available());
+
+        let with_command = RunOptions {
+            command: vec!["/bin/sh".to_string(), "-c".to_string(), "true".to_string()],
+            ..base.clone()
+        };
+        let err = validate_control(&with_command).unwrap_err().to_string();
+        assert!(err.contains("no payload command"), "{err}");
+
+        let with_tty = RunOptions {
+            tty: true,
+            ..base.clone()
+        };
+        let err = validate_control(&with_tty).unwrap_err().to_string();
+        assert!(err.contains("no payload console"), "{err}");
+
+        let with_capture = RunOptions {
+            capture: Some(std::path::PathBuf::from("/tmp/out")),
+            ..base.clone()
+        };
+        let err = validate_control(&with_capture).unwrap_err().to_string();
+        assert!(err.contains("drop --capture"), "{err}");
+
+        let with_workdir = RunOptions {
+            workdir: "/src".to_string(),
+            ..base
+        };
+        let err = validate_control(&with_workdir).unwrap_err().to_string();
+        assert!(err.contains("own cwd"), "{err}");
     }
 
     #[test]

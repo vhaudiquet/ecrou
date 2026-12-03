@@ -27,6 +27,19 @@ $ ecrou run -it ubuntu
 root@ecrou-vm-m2glhl:/# 
 ```
 
+A long-lived machine can serve exec channels on a host Unix socket
+instead of running one command:
+
+```
+$ ecrou run --control /run/user/$(id -u)/ecrou.sock alpine
+```
+
+Each connection is a channel: send an EXEC frame (argv, cwd, env,
+timeout), read stdout and stderr frames tagged with the channel id,
+then the command's exit frame. The machine stays up between channels.
+(Control channels are Linux-only: the guest helper is a static Linux
+binary the build compiles.)
+
 ## Embed ecrou into your project
 
 ecrou is both a library and a tiny CLI frontend around it. The library is embeddable into any project, allowing to use microVMs easily.

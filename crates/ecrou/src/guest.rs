@@ -26,6 +26,15 @@ pub const CAPTURE_STDOUT: &str = "/.ecrou-io/stdout";
 /// The payload's stderr, host-side under the capture directory.
 pub const CAPTURE_STDERR: &str = "/.ecrou-io/stderr";
 
+/// The guest path of the control helper, provisioned next to the init
+/// only for a `--control` run. Reserved like the other fixed paths.
+pub const CONTROL_BIN: &str = "/ecrou-control";
+
+/// The reserved vsock port the helper listens on. Fixed: the host and
+/// the guest helper are built together, and the parent that spawned the
+/// run knows the socket path, not a registry of ports.
+pub const CONTROL_PORT: u32 = 0xEC01;
+
 /// Where the init points the payload's stdout and stderr when the run
 /// captures them: guest paths under [`CAPTURE_DIR`], which the caller
 /// reads host-side as files in its capture directory.
@@ -63,23 +72,15 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Render the guest init. The payload runs as a child (never `exec`):
-/// the init must outlive it to write the exit code and power the
-/// machine off. A share that fails to mount is named on the console
-/// and ends the init with exit 126: a run without its shares is not
-/// the run that was asked for.
-pub fn init_script(
-    shares: &[GuestShare],
-    payload: &[String],
-    workdir: &str,
-    hostname: &str,
-    stdio: GuestStdio,
-    capture: Option<&GuestCapture>,
-) -> String {
+/// The head of every init script: the shebang, the generated-file
+/// marker, the share mounter, one mount call per share, and the
+/// hostname. Both the one-shot and the control init start here.
+fn init_prologue(shares: &[GuestShare], hostname: &str) -> String {
     let mut script = String::from(
         "#!/bin/sh\n\
-         # ecrou guest init: mount the shares, run the payload, report its\n\
-         # exit code, power off. Generated; do not edit.\n\
+         # ecrou guest init: mount the shares, set up the hostname, then\n\
+         # run the payload or serve the control channel. Generated; do not\n\
+         # edit.\n\
          set -u\n\n\
          mount_share() {\n\
          \x20   tag=\"$1\"; target=\"$2\"; ro=\"$3\"\n\
@@ -111,6 +112,23 @@ pub fn init_script(
         "echo {} > /etc/hostname 2>/dev/null || true\n\n",
         sh_quote(hostname)
     ));
+    script
+}
+
+/// Render the guest init. The payload runs as a child (never `exec`):
+/// the init must outlive it to write the exit code and power the
+/// machine off. A share that fails to mount is named on the console
+/// and ends the init with exit 126: a run without its shares is not
+/// the run that was asked for.
+pub fn init_script(
+    shares: &[GuestShare],
+    payload: &[String],
+    workdir: &str,
+    hostname: &str,
+    stdio: GuestStdio,
+    capture: Option<&GuestCapture>,
+) -> String {
+    let mut script = init_prologue(shares, hostname);
 
     script.push_str(&format!(
         "cd {} || exit 126\n\n",
@@ -167,9 +185,51 @@ pub fn init_script(
     script
 }
 
+/// Render the control-mode init. The helper is the workload: it binds
+/// the reserved vsock port and waits for channels instead of running a
+/// payload, so the machine lives until the helper dies. The exit-code
+/// write stays: if the helper exits, its code is the machine's, while
+/// each channel's command reports its own code on the channel.
+pub fn control_init_script(shares: &[GuestShare], hostname: &str) -> String {
+    let mut script = init_prologue(shares, hostname);
+    script.push_str(&format!(
+        "if [ ! -x {bin} ]; then echo 'ecrou: control helper missing' >&2; exit 126; fi\n",
+        bin = sh_quote(CONTROL_BIN)
+    ));
+    script.push_str(&format!(
+        "{} {}\n\ncode=$?\necho \"$code\" > {}\nexit \"$code\"\n",
+        sh_quote(CONTROL_BIN),
+        CONTROL_PORT,
+        sh_quote(EXIT_FILE),
+    ));
+    script
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_init_runs_the_helper_instead_of_a_payload() {
+        let shares = vec![GuestShare {
+            tag: "ws0".into(),
+            target: "/workspace".into(),
+            read_only: false,
+        }];
+        let script = control_init_script(&shares, "ecrou-vm-x");
+        assert!(
+            script.contains("mount_share 'ws0' '/workspace' 'rw'"),
+            "{script}"
+        );
+        assert!(script.contains("'/ecrou-control' 60417"), "{script}");
+        assert!(
+            script.contains("echo \"$code\" > '/.ecrou-exit'"),
+            "{script}"
+        );
+        // No payload: nothing after the helper but the exit handshake.
+        assert!(!script.contains("code=$?\n'/bin/sh'"), "{script}");
+        assert!(script.contains("control helper missing"), "{script}");
+    }
 
     #[test]
     fn quotes_shell_metacharacters() {

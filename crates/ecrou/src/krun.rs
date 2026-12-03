@@ -247,6 +247,30 @@ impl Krun {
         krun_ret(unsafe { f(ctx_id, tsi_flags) }, "krun_add_vsock")
     }
 
+    /// `krun_add_vsock_port2`: map a vsock port to a host Unix socket.
+    ///
+    /// With `listen`, the engine owns the Unix socket at `path` and
+    /// accepts host connections there, bridging each to `port` in the
+    /// guest; the guest must be listening on that port. The stable
+    /// 1.19 ABI spells the vtable API's
+    /// `krun_vsock_device_add_unix_port(dev, port, path, true)` as this
+    /// call. `path` must not exist: a stale socket is the caller's to
+    /// remove before the engine starts.
+    pub fn add_vsock_port(&self, ctx_id: u32, port: u32, path: &Path, listen: bool) -> Result<()> {
+        let path_c = path_cstring(path)?;
+        let f = symbol!(
+            self.lib,
+            b"krun_add_vsock_port2\0",
+            unsafe extern "C" fn(u32, u32, *const c_char, bool) -> i32,
+            "the engine predates host-to-guest vsock port mappings"
+        );
+        // Safety: path_c is NUL-terminated and outlives the call.
+        krun_ret(
+            unsafe { f(ctx_id, port, path_c.as_ptr(), listen) },
+            "krun_add_vsock_port2",
+        )
+    }
+
     /// `krun_set_workdir`
     pub fn set_workdir(&self, ctx_id: u32, workdir: &str) -> Result<()> {
         let workdir_c = CString::new(workdir).context("workdir contains a NUL")?;

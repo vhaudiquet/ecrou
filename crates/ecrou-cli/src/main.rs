@@ -97,6 +97,28 @@ fn cmd_run(args: &RunArgs, cli_verbose: bool) -> std::process::ExitCode {
              cannot land in the capture files and on the terminal"
         ));
     }
+    if args.control.is_some() {
+        if !args.command.is_empty() {
+            return fail(&anyhow::anyhow!(
+                "--control takes no payload command: exec requests arrive on the channel"
+            ));
+        }
+        if args.tty {
+            return fail(&anyhow::anyhow!(
+                "--control has no payload console: drop --tty"
+            ));
+        }
+        if args.capture.is_some() {
+            return fail(&anyhow::anyhow!(
+                "--control returns output on the channel: drop --capture"
+            ));
+        }
+        if args.workdir != "/" {
+            return fail(&anyhow::anyhow!(
+                "--control requests carry their own cwd: drop --workdir"
+            ));
+        }
+    }
     let mut options = RunOptions {
         image: args.image.clone(),
         command: args.command.clone(),
@@ -113,6 +135,7 @@ fn cmd_run(args: &RunArgs, cli_verbose: bool) -> std::process::ExitCode {
         tty: args.tty,
         no_cache: args.no_cache,
         capture: args.capture.clone(),
+        control: args.control.clone(),
         ..RunOptions::default()
     };
     for spec in &args.env {

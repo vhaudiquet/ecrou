@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
     name = "ecrou",
     version,
     about = "Run commands in disposable microVMs on libkrun",
-    after_help = "Examples:\n  ecrou run -it alpine                      a shell in the machine\n  ecrou run ubuntu -- uname -a              one command\n  ecrou run -v $PWD:/src ubuntu -- make     share the working tree into the machine\n  ecrou pull alpine                         fetch or refresh an image\n  ecrou probe                               check for requirements"
+    after_help = "Examples:\n  ecrou run -it alpine                      a shell in the machine\n  ecrou run ubuntu -- uname -a              one command\n  ecrou run -v $PWD:/src ubuntu -- make     share the working tree into the machine\n  ecrou run --control /run/ecrou.sock alpine  serve exec channels on a socket\n  ecrou pull alpine                         fetch or refresh an image\n  ecrou probe                               check for requirements"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -27,7 +27,8 @@ pub enum Command {
     /// boots once for the command, streams its stdio, and the run
     /// exits with the command's exit code; the machine is thrown
     /// away. Persistence crosses a --volume share or it does not
-    /// happen.
+    /// happen. With --control the machine instead serves exec channels
+    /// on a host Unix socket and lives until the process is killed.
     Run(RunArgs),
     /// Download an image from a registry
     ///
@@ -93,6 +94,12 @@ pub struct RunArgs {
     /// Ignore the cache: download the image fresh
     #[arg(long)]
     pub no_cache: bool,
+    /// Serve exec channels on a host Unix socket at PATH instead of
+    /// running one command. The machine lives until the process is
+    /// killed; each connection is one channel (incompatible with a
+    /// command, --tty, and --capture)
+    #[arg(long, value_name = "PATH")]
+    pub control: Option<std::path::PathBuf>,
 }
 
 /// Parse one `HOST:GUEST[:ro]` volume specification. The guest path
@@ -202,6 +209,26 @@ mod tests {
             panic!("run expected");
         };
         assert_eq!(args.workdir, "/src");
+    }
+
+    #[test]
+    fn control_takes_a_path_and_no_payload() {
+        let cli = Cli::try_parse_from([
+            "ecrou",
+            "run",
+            "--control",
+            "/run/user/1000/ecrou.sock",
+            "alpine",
+        ])
+        .expect("--control parses");
+        let Command::Run(args) = cli.command else {
+            panic!("run expected");
+        };
+        assert_eq!(
+            args.control.as_deref(),
+            Some(std::path::Path::new("/run/user/1000/ecrou.sock"))
+        );
+        assert!(args.command.is_empty());
     }
 
     #[test]
