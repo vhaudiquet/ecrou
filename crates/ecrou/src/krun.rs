@@ -3,7 +3,7 @@
 //! The library (`libkrun.so.1` on Linux, `libkrun.1.dylib` on macOS)
 //! loads through dlopen so a missing install is a remediation message
 //! rather than a link error. The
-//! symbol signatures mirror the `stable-1.19.x` headers; the main
+//! symbol signatures mirror the `stable-1.19.8` headers; the main
 //! branch is mid-rewrite to a vtable API and is not the target.
 //!
 //! The founding rule holds for this module too: libkrun's VMM runs in

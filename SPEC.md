@@ -30,7 +30,7 @@ the runtime.
 ## The engine
 
 One engine, libkrun, driven through its stable C ABI (the
-`stable-1.19.x` headers; the main branch is mid-rewrite to a vtable
+`stable-1.19.8` headers; the main branch is mid-rewrite to a vtable
 API and is not the target). ecrou `dlopen`s `libkrun.so.1` at runtime
 and fails with a remediation message naming the install when it is
 missing; nothing links at build time, and the snap bundles the library

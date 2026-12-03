@@ -99,7 +99,7 @@ parts:
     plugin: rust
     source: https://github.com/containers/libkrun
     source-type: git
-    source-tag: v1.19.7
+    source-tag: v1.19.8
     source-depth: 1
     rust-channel: "1.98.1"
     override-build: |
@@ -108,8 +108,8 @@ parts:
       # which is what makes guest-side chown work.
       cargo build --release -p libkrun --features net,blk
       install -Dm755 target/release/libkrun.so \
-        "$CRAFT_PART_INSTALL/lib/libkrun.so.1.19.7"
-      ln -s libkrun.so.1.19.7 "$CRAFT_PART_INSTALL/lib/libkrun.so.1"
+        "$CRAFT_PART_INSTALL/lib/libkrun.so.1.19.8"
+      ln -s libkrun.so.1.19.8 "$CRAFT_PART_INSTALL/lib/libkrun.so.1"
 
   libkrunfw:
     plugin: nil
