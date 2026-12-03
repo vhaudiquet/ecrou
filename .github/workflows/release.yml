@@ -219,6 +219,14 @@ jobs:
           # with clang + lld (keg-only, hence the PATH entry) and
           # downloads the Debian sysroot it links against.
           export PATH="$(brew --prefix lld)/bin:$PATH"
+          # The workspace build compiles every member, and the display
+          # crate's bindgen build script links libclang, which the
+          # runner image does not carry. The tarball needs libkrun
+          # only, so select it; make still prepares the cross sysroot
+          # and compiles the init blob.
+          perl -0pi -e 's/^members = \[/default-members = ["src\/libkrun"]\nmembers = [/m' \
+            /tmp/libkrun/Cargo.toml
+          grep -q '^default-members = \["src/libkrun"\]' /tmp/libkrun/Cargo.toml
           make -C /tmp/libkrun BLK=1 NET=1
 
       - name: Package
