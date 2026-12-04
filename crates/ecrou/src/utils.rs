@@ -182,8 +182,7 @@ const BREW_TOOL_FORMULAE: &[&str] = &[];
 /// Locate an external tool: PATH first, then the Homebrew keg
 /// directories. Returns the path, so callers spawn a deterministic
 /// binary instead of a whatever-came-first `Command`. The ext4 tests
-/// use it for the e2fsprogs oracle; the run itself shells out to
-/// nothing but `cp`.
+/// use it for the e2fsprogs oracle; the run itself starts no process.
 pub fn find_tool(name: &str) -> Option<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {

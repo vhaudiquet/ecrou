@@ -385,6 +385,7 @@ dependencies = [
  "log",
  "reqwest",
  "rust-fs-ext4",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",

@@ -76,8 +76,7 @@ Everything the host process may do, and nothing else:
   directory holding the run's image copy, plus the control socket's
   parent directory (the engine binds the socket there; the run removes
   a stale socket first)
-- exec: itself; libraries via `dlopen` (`libkrun.so.1`, libkrunfw);
-  `cp` for the per-run image copy
+- exec: itself; libraries via `dlopen` (`libkrun.so.1`, libkrunfw)
 - `/dev/kvm`: open, ioctl, mmap
 - net: TCP and UDP client sockets; with TSI these carry the guest's
   connections too, proxied host-side
