@@ -168,11 +168,43 @@ pub fn run(options: &RunOptions, progress: &dyn Progress) -> Result<i32> {
     run_prepared(&rootfs, options)
 }
 
+/// libkrun's vsock muxer holds a host descriptor for every live
+/// channel and can keep a closed one until the muxer drains. The usual
+/// soft limit of 1024 runs out once a few rooms are busy, and the
+/// machine then stops accepting control channels. Raise it to 64k,
+/// capped by the hard limit; a caller that already allows more keeps
+/// its value.
+fn raise_file_limit() {
+    // SAFETY: getrlimit/setrlimit take valid pointers to a local struct.
+    unsafe {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        if limit.rlim_max < 10_240 {
+            log::warn!(
+                "the open-file limit is {}; use at least 10240 for a busy machine",
+                limit.rlim_max
+            );
+        }
+        let want = limit.rlim_max.min(65_536);
+        if limit.rlim_cur >= want {
+            return;
+        }
+        limit.rlim_cur = want;
+        let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+    }
+}
+
 /// Boot one machine over an already-prepared rootfs. This is the
 /// boot half of [`run`]: prepare lands the tree, this boots it. The
 /// machine is a forked child that never execs; see [`run`] for the
 /// threading constraint that carries.
 pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32> {
+    raise_file_limit();
     if options.image.is_empty() {
         return Err(Error::Other(anyhow!("no image given")));
     }
