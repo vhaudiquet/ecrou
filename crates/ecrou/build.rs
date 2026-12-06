@@ -35,13 +35,26 @@ fn main() {
     }
 
     let compiler = env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let status = Command::new(&compiler)
+    let status = match Command::new(&compiler)
         .args(["-O2", "-static", "-s", "-o"])
         .arg(&helper)
         .arg(&source)
         .arg("-lutil")
         .status()
-        .unwrap_or_else(|err| panic!("cannot run {compiler} for the guest control helper: {err}"));
+    {
+        Ok(status) => status,
+        Err(err) => {
+            // No C toolchain is not this crate's failure: control mode
+            // refuses at run time through agent_available(), and a
+            // consumer that never uses it keeps building.
+            println!(
+                "cargo:warning=cannot run {compiler} for the guest control helper ({err}); \
+                 control mode will be unavailable"
+            );
+            std::fs::write(&helper, []).expect("writing the empty helper marker");
+            return;
+        }
+    };
     if !status.success() {
         panic!(
             "{compiler} failed to build the guest control helper; \
