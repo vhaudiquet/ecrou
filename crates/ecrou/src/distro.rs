@@ -80,15 +80,27 @@ pub fn parse_image_ref(input: &str, arch: &str) -> Result<ImageSource> {
         return Ok(parse_oci_ref(input, arch)?);
     }
 
-    // Try to parse as known distro
-    let (name, version) = match input.split_once(':') {
-        Some((n, v)) => (n, Some(v.to_string())),
+    // A digest pin names an OCI manifest, never a distro tarball, so it
+    // is peeled before the ':' below would read as a tag separator.
+    let (without_digest, digest) = match digest_separator(input) {
+        Some(at) => (
+            &input[..at],
+            Some(validate_digest(&input[at + 1..]).map_err(anyhow::Error::msg)?),
+        ),
         None => (input, None),
+    };
+
+    // Try to parse as known distro
+    let (name, version) = match without_digest.split_once(':') {
+        Some((n, v)) => (n, Some(v.to_string())),
+        None => (without_digest, None),
     };
 
     // Check if it's a known distro with optimized path
     match name.to_lowercase().as_str() {
-        "ubuntu" | "alpine" => {
+        // A pinned reference is an OCI one (the bare `ubuntu@sha256:…`
+        // always parsed that way); the unpinned name stays the tarball.
+        "ubuntu" | "alpine" if digest.is_none() => {
             let distro = Distro::from_name(name)?;
             Ok(ImageSource::DirectTarball { distro, version })
         }
@@ -99,7 +111,7 @@ pub fn parse_image_ref(input: &str, arch: &str) -> Result<ImageSource> {
                 registry: "docker.io".to_string(),
                 repository: "library/archlinux".to_string(),
                 tag: version.unwrap_or_else(|| "latest".to_string()),
-                digest: None,
+                digest,
                 architecture: oci_arch,
             })
         }
@@ -110,7 +122,7 @@ pub fn parse_image_ref(input: &str, arch: &str) -> Result<ImageSource> {
                 registry: "docker.io".to_string(),
                 repository: "gentoo/stage3".to_string(),
                 tag: version.unwrap_or_else(|| "latest".to_string()),
-                digest: None,
+                digest,
                 architecture: oci_arch,
             })
         }
@@ -1099,6 +1111,66 @@ mod tests {
         assert_eq!(registry, "localhost:5000");
         assert_eq!(repository, "org/img");
         assert!(digest.is_some());
+    }
+
+    /// A digest pin on a distro name must survive the shortcut: it
+    /// used to be glued onto the tag (`arch:latest@sha256:…`) or onto
+    /// the tarball version (`ubuntu:24.04@sha256:…`).
+    #[test]
+    fn a_digest_pin_on_a_distro_name_stays_a_digest() {
+        let pinned = format!("sha256:{SHA256_ABC}");
+
+        // arch/gentoo map onto OCI repositories; the pin rides along.
+        for (input, repository) in [
+            ("arch:latest", "library/archlinux"),
+            ("gentoo", "gentoo/stage3"),
+        ] {
+            let src = parse_image_ref(&format!("{input}@{pinned}"), "amd64").unwrap();
+            let ImageSource::OciImage {
+                registry,
+                repository: repo,
+                tag,
+                digest,
+                ..
+            } = src
+            else {
+                panic!("expected OCI source for {input}");
+            };
+            assert_eq!(registry, "docker.io");
+            assert_eq!(repo, repository);
+            assert_eq!(tag, "latest");
+            assert_eq!(digest.as_deref(), Some(pinned.as_str()));
+        }
+
+        // ubuntu/alpine are tarball shortcuts, but a pin names an OCI
+        // manifest: it takes the OCI route, tag intact (the same route
+        // a bare `ubuntu@sha256:…` always took).
+        let src = parse_image_ref(&format!("ubuntu:24.04@{pinned}"), "amd64").unwrap();
+        let ImageSource::OciImage {
+            repository,
+            tag,
+            digest,
+            ..
+        } = src
+        else {
+            panic!("expected OCI source");
+        };
+        assert_eq!(repository, "library/ubuntu");
+        assert_eq!(tag, "24.04");
+        assert_eq!(digest.as_deref(), Some(pinned.as_str()));
+
+        // The unpinned shortcut is untouched.
+        assert!(matches!(
+            parse_image_ref("ubuntu:24.04", "amd64").unwrap(),
+            ImageSource::DirectTarball { .. }
+        ));
+        assert!(matches!(
+            parse_image_ref("alpine", "amd64").unwrap(),
+            ImageSource::DirectTarball { .. }
+        ));
+
+        // A malformed pin after a distro name is still an error.
+        assert!(parse_image_ref("arch@sha256:tooshort", "amd64").is_err());
     }
 
     #[test]
