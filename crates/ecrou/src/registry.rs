@@ -487,39 +487,52 @@ fn download_blob_with_auth(
     let total_size = response.content_length().unwrap_or(0);
 
     progress.begin(label, Unit::Bytes, (total_size > 0).then_some(total_size));
+    stream_blob(&mut response, dest, url, expected_digest, progress)
+}
 
-    let mut file = std::fs::File::create(dest).context("Failed to create destination file")?;
+/// Stream one blob into `dest` and verify it against `expected_digest`.
+/// The progress operation begun by the caller ends here on every path,
+/// success or not: a sink is told finish() exactly once per begin(), so
+/// a failed layer leaves no bar hanging and no implicit open operation
+/// behind it.
+fn stream_blob(
+    body: &mut impl Read,
+    dest: &Path,
+    url: &str,
+    expected_digest: &str,
+    progress: &dyn Progress,
+) -> anyhow::Result<()> {
+    let result: anyhow::Result<()> = (|| {
+        let mut file = std::fs::File::create(dest).context("Failed to create destination file")?;
 
-    let mut hasher = DownloadHasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = response.read(&mut buf).context("Failed to read chunk")?;
-        if n == 0 {
-            break;
+        let mut hasher = DownloadHasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = body.read(&mut buf).context("Failed to read chunk")?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).context("Failed to write chunk")?;
+            hasher.update(&buf[..n]);
+            progress.advance(n as u64);
         }
-        file.write_all(&buf[..n]).context("Failed to write chunk")?;
-        hasher.update(&buf[..n]);
-        progress.advance(n as u64);
-    }
 
-    file.flush().context("Failed to flush the layer file")?;
+        file.flush().context("Failed to flush the layer file")?;
 
-    // The blob was addressed by this digest in the manifest; a mismatch means
-    // truncated or tampered content.  The blob lives in a temp directory that
-    // is discarded on error, so a bad layer never reaches the cache.
-    let verified = hasher.verify(Some(expected_digest)).with_context(|| {
-        format!(
-            "layer blob {} failed verification against manifest digest",
-            url
-        )
-    });
+        // The blob was addressed by this digest in the manifest; a mismatch
+        // means truncated or tampered content.  The blob lives in a temp
+        // directory that is discarded on error, so a bad layer never reaches
+        // the cache.
+        hasher.verify(Some(expected_digest)).with_context(|| {
+            format!(
+                "layer blob {} failed verification against manifest digest",
+                url
+            )
+        })
+    })();
 
-    // The operation ended — success or not. A sink is told finish()
-    // exactly once per begin(), so a failed layer leaves no bar
-    // hanging and no implicit open operation behind it.
     progress.finish();
-    verified?;
-    Ok(())
+    result
 }
 
 /// Map an OCI layer mediaType to the appropriate file extension.
@@ -618,5 +631,52 @@ mod tests {
     fn test_media_type_to_extension_unknown_falls_back_to_gz() {
         assert_eq!(media_type_to_extension(""), "tar.gz");
         assert_eq!(media_type_to_extension("text/plain"), "tar.gz");
+    }
+
+    /// A sink that counts begin/finish pairs, to hold the protocol's
+    /// exactly-once promise on the error paths too.
+    #[derive(Default)]
+    struct RecordingSink {
+        begins: std::sync::atomic::AtomicUsize,
+        finishes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::progress::Progress for RecordingSink {
+        fn begin(&self, _: &str, _: crate::progress::Unit, _: Option<u64>) {
+            self.begins
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn advance(&self, _: u64) {}
+        fn finish(&self) {
+            self.finishes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_failed_blob_download_still_finishes_its_progress() {
+        use crate::progress::Progress;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingSink::default();
+        sink.begin("layer", crate::progress::Unit::Bytes, Some(5));
+        // The body is "hello"; a digest of zeros cannot match it, so the
+        // download fails after begin() and before finish() would run.
+        let mut body: &[u8] = b"hello";
+        let expected = format!("sha256:{}", "0".repeat(64));
+        let err = super::stream_blob(
+            &mut body,
+            &dir.path().join("blob"),
+            "http://example.invalid/blob",
+            &expected,
+            &sink,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("failed verification"),
+            "{err:#}"
+        );
+        assert_eq!(sink.begins.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(sink.finishes.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
