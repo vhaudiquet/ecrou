@@ -192,7 +192,8 @@ pub(crate) fn host_resolver_content() -> Option<String> {
 }
 
 /// Lines naming a loopback nameserver go: the guest's loopback is its
-/// own, and the stub resolvers live on the host's.
+/// own, and the stub resolvers live on the host's. Both families count:
+/// systemd-resolved's stub answers on `127.0.0.53` and `::1`.
 fn drop_loopback_nameservers(config: &str) -> String {
     config
         .lines()
@@ -201,7 +202,7 @@ fn drop_loopback_nameservers(config: &str) -> String {
                 Some(r) => r.trim(),
                 None => return true,
             };
-            !rest.starts_with("127.")
+            !(rest.starts_with("127.") || rest == "::1")
         })
         .fold(String::new(), |mut acc, line| {
             acc.push_str(line);
@@ -288,6 +289,12 @@ mod tests {
         assert_eq!(
             drop_loopback_nameservers(config),
             "search 127.example\nnameserver 10.0.0.1\n"
+        );
+        // The IPv6 loopback is as useless in the guest as the IPv4 one.
+        let config = "nameserver ::1\nnameserver 2001:db8::53\n";
+        assert_eq!(
+            drop_loopback_nameservers(config),
+            "nameserver 2001:db8::53\n"
         );
     }
 
