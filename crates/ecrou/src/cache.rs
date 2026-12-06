@@ -168,10 +168,11 @@ pub(crate) fn host_resolver_content() -> Option<String> {
     // guest, where nothing listens. The source of truth is
     // systemd-resolved's uplink config when present, and loopback
     // nameservers are dropped from whatever is copied.
-    match std::fs::read_to_string("/run/systemd/resolve/resolv.conf")
-        .or_else(|_| std::fs::read_to_string("/etc/resolv.conf"))
-    {
-        Ok(s) if !s.trim().is_empty() => {
+    match first_nonempty(&[
+        Path::new("/run/systemd/resolve/resolv.conf"),
+        Path::new("/etc/resolv.conf"),
+    ]) {
+        Some(s) => {
             let content = drop_loopback_nameservers(&s);
             if content.contains("nameserver ") {
                 Some(content)
@@ -180,15 +181,27 @@ pub(crate) fn host_resolver_content() -> Option<String> {
                 None
             }
         }
-        Ok(_) => {
-            log::debug!("host resolver config is empty; leaving the image's in place");
-            None
-        }
-        Err(e) => {
-            log::debug!("no host resolver config ({e}); leaving the image's in place");
+        None => {
+            log::debug!("no host resolver config; leaving the image's in place");
             None
         }
     }
+}
+
+/// The first readable file among `paths` with content. An empty file is
+/// a missing one - systemd-resolved leaves an empty uplink config when
+/// it has no upstream - and the next source may still answer.
+fn first_nonempty(paths: &[&Path]) -> Option<String> {
+    paths
+        .iter()
+        .find_map(|path| match std::fs::read_to_string(path) {
+            Ok(text) if !text.trim().is_empty() => Some(text),
+            Ok(_) => None,
+            Err(e) => {
+                log::debug!("no resolver config at {} ({e})", path.display());
+                None
+            }
+        })
 }
 
 /// Lines naming a loopback nameserver go: the guest's loopback is its
@@ -296,6 +309,28 @@ mod tests {
             drop_loopback_nameservers(config),
             "nameserver 2001:db8::53\n"
         );
+    }
+
+    #[test]
+    fn an_empty_resolver_config_falls_through_to_the_next_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("resolv.conf");
+        std::fs::write(&empty, "\n").unwrap();
+        let full = dir.path().join("fallback.conf");
+        std::fs::write(&full, "nameserver 192.0.2.53\n").unwrap();
+        let absent = dir.path().join("absent.conf");
+
+        // An empty file is a missing one: the fallback still answers.
+        assert_eq!(
+            first_nonempty(&[&empty, &full]).as_deref(),
+            Some("nameserver 192.0.2.53\n")
+        );
+        assert_eq!(
+            first_nonempty(&[&absent, &full]).as_deref(),
+            Some("nameserver 192.0.2.53\n")
+        );
+        // Nothing to copy: the image's own config stays.
+        assert_eq!(first_nonempty(&[&empty, &absent]), None);
     }
 
     fn direct_tarball(distro: Distro, version: &str) -> ImageSource {
