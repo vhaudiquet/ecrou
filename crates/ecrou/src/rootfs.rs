@@ -126,23 +126,23 @@ fn newest_cached_version(
     alias: &str,
 ) -> Option<String> {
     let series = alias.matches('.').count() == 1;
-    let prefix = format!("{}-", distro.name());
-    let suffix = format!("-{}.tar.gz", distro.arch_name(arch));
+    let wanted_arch = distro.arch_name(arch);
     let mut best: Option<(Vec<u64>, String)> = None;
     for entry in std::fs::read_dir(cache_dir).ok()?.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
-        let Some(version) = name
-            .strip_prefix(&prefix)
-            .and_then(|n| n.strip_suffix(&suffix))
+        // The entry name cache.rs writes, read back: its distro and arch
+        // fields keep sidecars and foreign entries out.
+        let Some((entry_distro, version, entry_arch)) = crate::cache::parse_distro_entry(name)
         else {
             continue;
         };
-        // A version is dots and digits only. That shape, the distro
-        // prefix and the arch suffix together keep sidecars and
-        // foreign entries out.
+        if entry_distro != *distro || entry_arch != wanted_arch {
+            continue;
+        }
+        // A version is dots and digits only.
         let dotted = version.contains('.');
         if version.is_empty()
             || dotted == (alias == "edge")

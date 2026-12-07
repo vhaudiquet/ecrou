@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context};
 
-use crate::distro::ImageSource;
+use crate::distro::{Distro, ImageSource};
 use crate::download::digest_sidecar;
 use crate::progress::Progress;
 use crate::registry::fetch_oci_digest;
@@ -224,11 +224,35 @@ fn drop_loopback_nameservers(config: &str) -> String {
         })
 }
 
+/// The cache entry name of a distro tarball: the one place the layout
+/// is written. `version` is whatever the caller carries - a resolved
+/// number, or `latest` before one is known.
+pub(crate) fn distro_entry_name(distro: Distro, version: &str, arch: &str) -> String {
+    format!(
+        "{}-{}-{}.tar.gz",
+        distro.name(),
+        version,
+        distro.arch_name(arch)
+    )
+}
+
+/// The distro, version and distro arch a cache entry name carries, when
+/// it is a distro tarball entry: the inverse of [`distro_entry_name`].
+pub(crate) fn parse_distro_entry(name: &str) -> Option<(Distro, &str, &str)> {
+    let stem = name.strip_suffix(".tar.gz")?;
+    [Distro::Ubuntu, Distro::Alpine]
+        .into_iter()
+        .find_map(|distro| {
+            let rest = stem.strip_prefix(distro.name())?.strip_prefix('-')?;
+            let (version, arch) = rest.rsplit_once('-')?;
+            Some((distro, version, arch))
+        })
+}
+
 /// Generate a cache filename based on the image source
 fn generate_cache_filename(source: &ImageSource, arch: &str) -> String {
     match source {
         ImageSource::DirectTarball { distro, version } => {
-            let distro_arch = distro.arch_name(arch);
             // Pure naming: no URL resolution, no network, ever — a
             // path derivation is a string shape, not an I/O decision.
             // The version here is whatever the caller carries
@@ -236,12 +260,7 @@ fn generate_cache_filename(source: &ImageSource, arch: &str) -> String {
             // paths always name numbers). Dist artifacts are gzipped
             // tarballs; a new artifact format changes extraction and
             // this line together.
-            format!(
-                "{}-{}-{}.tar.gz",
-                distro.name(),
-                version.as_deref().unwrap_or("latest"),
-                distro_arch,
-            )
+            distro_entry_name(*distro, version.as_deref().unwrap_or("latest"), arch)
         }
         ImageSource::OciImage {
             registry,
@@ -285,7 +304,6 @@ fn generate_cache_filename(source: &ImageSource, arch: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::distro::Distro;
 
     #[test]
     fn loopback_nameservers_dropped() {
@@ -349,6 +367,24 @@ mod tests {
             cache.tarball_path(&direct_tarball(Distro::Alpine, "3.23.1"), "amd64"),
             PathBuf::from("/cache/alpine-3.23.1-x86_64.tar.gz")
         );
+    }
+
+    #[test]
+    fn a_distro_entry_name_parses_back() {
+        for distro in [Distro::Ubuntu, Distro::Alpine] {
+            let name = distro_entry_name(distro, "24.04.3", "arm64");
+            assert_eq!(
+                parse_distro_entry(&name),
+                Some((distro, "24.04.3", distro.arch_name("arm64").as_str()))
+            );
+        }
+        // Foreign entries and sidecars do not parse as distro entries.
+        assert_eq!(
+            parse_distro_entry("oci-docker_io-library_ubuntu-latest-amd64.tar.gz"),
+            None
+        );
+        assert_eq!(parse_distro_entry("ubuntu-24.04-amd64.img"), None);
+        assert_eq!(parse_distro_entry("ubuntu-24.04-amd64.tar.gz.lock"), None);
     }
 
     #[test]
