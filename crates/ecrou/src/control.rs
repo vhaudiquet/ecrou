@@ -538,7 +538,7 @@ pub fn remove_socket(path: &Path) {
 /// cannot produce a Linux guest binary (macOS hosts, cross builds);
 /// control mode refuses those instead of provisioning an unexecutable
 /// file.
-pub const AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ecrou-control"));
+const AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ecrou-control"));
 
 /// Whether the embedded guest helper was built for this target.
 pub fn agent_available() -> bool {
