@@ -38,6 +38,56 @@ jobs:
       - name: cargo test
         run: cargo test
 
+  helper:
+    name: guest helper — strict C, sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # build.rs compiles this file with a plain `cc`, so the library
+      # builds everywhere a C compiler exists. Warnings become errors
+      # here instead, where the compiler version is known: a consumer's
+      # older compiler must not fail their build over a new warning.
+      - name: Build with warnings as errors
+        run: |
+          cc -Wall -Wextra -Werror -O2 -static -s \
+            -o /tmp/ecrou-control crates/ecrou/src/agent/control_agent.c -lutil
+
+      # The sanitizers and a static link exclude each other, so the
+      # checked build is a second, dynamic binary.
+      - name: Build with the sanitizers
+        run: |
+          cc -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer \
+            -fsanitize=address,undefined \
+            -o /tmp/ecrou-control-asan \
+            crates/ecrou/src/agent/control_agent.c -lutil
+
+      # GCC's ASan does not expect the ASLR entropy current kernels
+      # give it and refuses to start ("unexpected memory mapping").
+      - name: Lower the ASLR entropy for ASan
+        run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      # The tests drive the helper over `--unix`, so no machine and no
+      # /dev/kvm are involved. A killed helper has no exit status to
+      # read, hence log_path: otherwise the report dies with the
+      # process.
+      - name: Tests against the sanitizer build
+        env:
+          ECROU_CONTROL_AGENT: /tmp/ecrou-control-asan
+          ASAN_OPTIONS: abort_on_error=1:detect_leaks=0:log_path=/tmp/asan
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1:log_path=/tmp/ubsan
+        run: |
+          set -euo pipefail
+          cargo test -p ecrou --lib agent
+          if compgen -G "/tmp/asan.*" > /dev/null || compgen -G "/tmp/ubsan.*" > /dev/null; then
+            cat /tmp/asan.* /tmp/ubsan.* 2>/dev/null || true
+            exit 1
+          fi
+
   macos:
     name: macos — fmt, clippy, test, probe
     runs-on: macos-26
