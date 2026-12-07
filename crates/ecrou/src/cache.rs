@@ -94,7 +94,7 @@ impl EntryLock {
     pub(crate) fn acquire(entry: &Path, progress: &dyn Progress) -> anyhow::Result<Self> {
         use std::os::fd::AsRawFd;
 
-        let lock_path = entry.with_extension("lock");
+        let lock_path = crate::utils::sidecar(entry, "lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -224,6 +224,25 @@ fn drop_loopback_nameservers(config: &str) -> String {
         })
 }
 
+/// Escape one reference field into a cache entry name. `_` separates
+/// the fields, so it is escaped inside one, with `%` as the escape
+/// character: a tag literally named `sha256_abc` and the pin
+/// `sha256:abc` cannot land on the same entry.
+fn escape_field(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    for c in field.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '_' => out.push_str("%5F"),
+            ':' => out.push_str("%3A"),
+            '/' => out.push_str("%2F"),
+            '\\' => out.push_str("%5C"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The cache entry name of a distro tarball: the one place the layout
 /// is written. `version` is whatever the caller carries - a resolved
 /// number, or `latest` before one is known.
@@ -269,23 +288,23 @@ fn generate_cache_filename(source: &ImageSource, arch: &str) -> String {
             digest,
             architecture,
         } => {
-            // Sanitize for filename. A digest pin replaces the tag in
-            // the name: two references differing only by pin must not
-            // share an entry.
-            let safe_registry = registry.replace(['.', ':'], "_");
-            let safe_repo = repository.replace(['/', ':'], "_");
-            let reference = digest.as_deref().unwrap_or(tag).replace(':', "_");
+            // Escape for filename. A digest pin replaces the tag in the
+            // name: two references differing only by pin must not share
+            // an entry.
+            let reference = digest.as_deref().unwrap_or(tag);
             format!(
-                "oci-{}-{}-{}-{}.tar.gz",
-                safe_registry, safe_repo, reference, architecture
+                "oci_{}_{}_{}_{}.tar.gz",
+                escape_field(registry),
+                escape_field(repository),
+                escape_field(reference),
+                escape_field(architecture)
             )
         }
         ImageSource::LocalTarball { path } => {
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("rootfs")
-                .replace(['/', '\\', ':'], "_");
+                .unwrap_or("rootfs");
             // Size and mtime key the entry: an edited archive lands
             // in a fresh entry name, never a stale one.
             let meta = std::fs::metadata(path);
@@ -296,7 +315,7 @@ fn generate_cache_filename(source: &ImageSource, arch: &str) -> String {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            format!("local-{}-{:x}-{:x}.tar.gz", stem, len, mtime)
+            format!("local-{}-{:x}-{:x}.tar.gz", escape_field(stem), len, mtime)
         }
     }
 }
@@ -387,19 +406,46 @@ mod tests {
         assert_eq!(parse_distro_entry("ubuntu-24.04-amd64.tar.gz.lock"), None);
     }
 
-    #[test]
-    fn cache_filename_oci_sanitized() {
-        let cache = RootfsCache::new("/cache");
-        let source = ImageSource::OciImage {
+    fn oci(tag: &str, digest: Option<&str>) -> ImageSource {
+        ImageSource::OciImage {
             registry: "docker.io".to_string(),
             repository: "library/ubuntu".to_string(),
-            tag: "latest".to_string(),
-            digest: None,
+            tag: tag.to_string(),
+            digest: digest.map(str::to_string),
             architecture: "amd64".to_string(),
-        };
+        }
+    }
+
+    #[test]
+    fn cache_filename_oci_escaped() {
+        let cache = RootfsCache::new("/cache");
         assert_eq!(
-            cache.tarball_path(&source, "amd64"),
-            PathBuf::from("/cache/oci-docker_io-library_ubuntu-latest-amd64.tar.gz")
+            cache.tarball_path(&oci("latest", None), "amd64"),
+            PathBuf::from("/cache/oci_docker.io_library%2Fubuntu_latest_amd64.tar.gz")
+        );
+    }
+
+    #[test]
+    fn a_tag_named_like_a_pin_gets_its_own_entry() {
+        let cache = RootfsCache::new("/cache");
+        // The pin's `:` and the tag's literal `_` must not collapse into
+        // the same character.
+        assert_ne!(
+            cache.tarball_path(&oci("sha256_abc", None), "amd64"),
+            cache.tarball_path(&oci("unused", Some("sha256:abc")), "amd64")
+        );
+    }
+
+    #[test]
+    fn sidecars_keep_the_whole_entry_name() {
+        // `x.tar.gz` and a future `x.tar.zst` must not share `x.tar.lock`.
+        assert_eq!(
+            crate::utils::sidecar(Path::new("/cache/x.tar.gz"), "lock"),
+            PathBuf::from("/cache/x.tar.gz.lock")
+        );
+        assert_ne!(
+            crate::utils::sidecar(Path::new("/cache/x.tar.gz"), "img"),
+            crate::utils::sidecar(Path::new("/cache/x.tar.zst"), "img")
         );
     }
 

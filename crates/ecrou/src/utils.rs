@@ -44,6 +44,17 @@ static PARTIAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// threads. Two writers racing on the same cache entry each complete
 /// their own file, so whichever rename lands last, the bytes at `dest`
 /// are whole.
+/// A sidecar path next to `path`: `foo.tar.gz` with `lock` gives
+/// `foo.tar.gz.lock`. Suffixes append, never replace an extension: the
+/// entry's whole name is its identity, so `x.tar.gz` and `x.tar.zst`
+/// cannot land on the same lock or image file.
+pub fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 pub fn partial_path(dest: &Path) -> PathBuf {
     let seq = PARTIAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     dest.with_extension(format!("partial.{}-{seq}", std::process::id()))

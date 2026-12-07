@@ -30,9 +30,7 @@ pub(crate) fn http_client(request_window: Option<Duration>) -> anyhow::Result<Cl
 /// Path of the digest sidecar file for a cached OCI image.
 /// e.g. `foo.tar.gz` → `foo.tar.gz.digest`
 pub(crate) fn digest_sidecar(cache_path: &Path) -> PathBuf {
-    let mut s = cache_path.as_os_str().to_owned();
-    s.push(".digest");
-    PathBuf::from(s)
+    crate::utils::sidecar(cache_path, "digest")
 }
 
 /// Incremental sha256+sha512 hasher used to verify downloaded content against

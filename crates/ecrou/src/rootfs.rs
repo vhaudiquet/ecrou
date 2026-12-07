@@ -192,7 +192,7 @@ impl RootfsCache {
                 crate::image::build_rootfs_image(path, &image, progress)?;
             }
             _ => {
-                let entry_image = cache_path.with_extension("img");
+                let entry_image = crate::utils::sidecar(&cache_path, "img");
                 self.ensure_image(&cache_path, &entry_image, progress)?;
                 crate::image::copy_image(&entry_image, &image)?;
             }
@@ -211,7 +211,7 @@ impl RootfsCache {
         let (_, cache_path, downloaded) = self.ensure_entry(req, progress, true)?;
         // The image is the deliverable: pull leaves the entry ready to
         // boot, so a run pays for a copy, never for a build.
-        let entry_image = cache_path.with_extension("img");
+        let entry_image = crate::utils::sidecar(&cache_path, "img");
         self.ensure_image(&cache_path, &entry_image, progress)?;
         Ok(Pulled {
             cache_path,
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(pulled.cache_path, entry);
         // The image is the deliverable: pull leaves it next to the
         // tarball, and a second pull rebuilds nothing.
-        let image = entry.with_extension("img");
+        let image = crate::utils::sidecar(&entry, "img");
         assert!(image.exists());
         let before = std::fs::metadata(&image).unwrap().modified().unwrap();
         let pulled = cache.pull(&req, &NoProgress).unwrap();
