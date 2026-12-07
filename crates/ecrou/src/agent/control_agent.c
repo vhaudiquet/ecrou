@@ -10,6 +10,11 @@
  * connection that drops takes the children that channel started with
  * it; the machine itself keeps waiting for the next channel.
  *
+ * `--unix PATH` listens on a Unix socket instead of the vsock port.
+ * That is the test and diagnostic mode: the host half connects to it
+ * with no machine in between, so `cargo test` drives this program
+ * directly.
+ *
  * Wire format, all integers big-endian:
  *
  *   frame:    u32 payload_len | u8 kind | u32 channel | payload
@@ -36,8 +41,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1228,34 +1235,92 @@ static void reap_workers(void) {
     }
 }
 
-int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s VSOCK_PORT\n", argv[0]);
-        return 126;
-    }
-    char *end = NULL;
-    unsigned long port = strtoul(argv[1], &end, 10);
-    if (end == argv[1] || *end != '\0' || port > UINT32_MAX) {
-        fprintf(stderr, "ecrou-control: invalid vsock port %s\n", argv[1]);
-        return 126;
-    }
-
-    signal(SIGPIPE, SIG_IGN);
-
-    int listener = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (listener < 0) {
+/* The production listener: the reserved vsock port the control init
+ * script passes on the command line. */
+static int bind_vsock(unsigned long port) {
+    int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    if (fd < 0) {
         perror("ecrou-control: socket(AF_VSOCK)");
-        return 126;
+        return -1;
     }
     struct sockaddr_vm addr;
     memset(&addr, 0, sizeof(addr));
     addr.svm_family = AF_VSOCK;
     addr.svm_cid = VMADDR_CID_ANY;
     addr.svm_port = (uint32_t)port;
-    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("ecrou-control: bind");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* `--unix PATH`: a Unix socket instead of the vsock port, so the host
+ * half can drive this program without a machine in between. */
+static int bind_unix(const char *path) {
+    const size_t max = sizeof(((struct sockaddr_un *)0)->sun_path);
+    size_t len = strlen(path);
+    if (len >= max) {
+        fprintf(stderr,
+                "ecrou-control: socket path is %zu bytes, over the %zu-byte limit\n",
+                len, max - 1);
+        return -1;
+    }
+    /* A socket left by a killed run is ours to replace; anything else
+     * at the path is not. */
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) {
+            fprintf(stderr, "ecrou-control: %s exists and is not a socket\n",
+                    path);
+            return -1;
+        }
+        if (unlink(path) != 0) {
+            perror("ecrou-control: unlink");
+            return -1;
+        }
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("ecrou-control: socket(AF_UNIX)");
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, len);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("ecrou-control: bind");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int main(int argc, char **argv) {
+    int listener = -1;
+    if (argc == 3 && strcmp(argv[1], "--unix") == 0) {
+        listener = bind_unix(argv[2]);
+    } else if (argc == 2 && strcmp(argv[1], "--unix") != 0) {
+        char *end = NULL;
+        unsigned long port = strtoul(argv[1], &end, 10);
+        if (end == argv[1] || *end != '\0' || port > UINT32_MAX) {
+            fprintf(stderr, "ecrou-control: invalid vsock port %s\n", argv[1]);
+            return 126;
+        }
+        listener = bind_vsock(port);
+    } else {
+        fprintf(stderr, "usage: %s VSOCK_PORT\n       %s --unix SOCKET_PATH\n",
+                argv[0], argv[0]);
         return 126;
     }
+    if (listener < 0) {
+        return 126;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+
     if (listen(listener, 16) != 0) {
         perror("ecrou-control: listen");
         return 126;

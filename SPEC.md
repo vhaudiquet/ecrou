@@ -132,6 +132,9 @@ so it knows the path, and the machine dies with the process. The helper
 is provisioned into the image beside the init (a static Linux binary,
 no image-side dependency), not started as a host service. It keeps at
 most 64 live workers; a connection past the cap gets ERROR and closes.
+The same binary takes `--unix PATH` and listens on a Unix socket
+instead of the vsock port, which is how the crate's tests drive it with
+no machine in between.
 Control mode
 is Linux-only: the helper is compiled natively at build time, and a
 macOS host has no Linux cross toolchain, so the run refuses rather than

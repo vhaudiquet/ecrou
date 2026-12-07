@@ -41,3 +41,5 @@ pub(crate) fn stage_agent(dir: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(test)]
+mod tests;
