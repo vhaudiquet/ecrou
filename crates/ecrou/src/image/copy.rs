@@ -2,7 +2,6 @@
 //!
 //! Part of the ext4 image pipeline; see [`crate::image`] for the whole.
 
-use std::io::Read;
 use std::path::Path;
 
 use anyhow::Context;
@@ -39,7 +38,7 @@ pub(crate) fn copy_image(src: &Path, dst: &Path) -> anyhow::Result<()> {
 /// into a 640 MiB one on every run.
 #[cfg(target_os = "linux")]
 fn clone_or_copy_extents(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
 
     let mut input = std::fs::File::open(src)?;
     let mut output = std::fs::File::create(dst)?;
