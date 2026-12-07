@@ -2,9 +2,9 @@
 //!
 //! Part of distro reference handling; see [`crate::distro`] for the whole.
 
-use super::map_oci_arch;
 use super::Distro;
 use super::ImageSource;
+use crate::utils::map_oci_arch;
 use crate::Result;
 use std::path::PathBuf;
 

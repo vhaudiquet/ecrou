@@ -4,7 +4,6 @@
 
 use super::fetch::expected_digest;
 use super::fetch::fetch_text;
-use super::map_arch;
 use super::Artifact;
 use super::Distro;
 use anyhow::anyhow;
@@ -100,7 +99,7 @@ fn fetch_alpine_minor_version(minor: &str, arch: &str) -> anyhow::Result<String>
 }
 
 pub(super) fn resolve_alpine_version(version: Option<&str>, arch: &str) -> anyhow::Result<String> {
-    let alpine_arch = map_arch(Distro::Alpine, arch);
+    let alpine_arch = Distro::Alpine.arch_name(arch);
     Ok(match version.unwrap_or("latest") {
         "latest" | "stable" => fetch_alpine_latest_version(&alpine_arch)?,
         // edge is a rolling branch; query the CDN to get the current
@@ -123,7 +122,7 @@ pub(super) fn resolve_alpine_version(version: Option<&str>, arch: &str) -> anyho
 
 pub(super) fn resolve_alpine_url(version: Option<&str>, arch: &str) -> anyhow::Result<String> {
     let version_str = version.unwrap_or("latest");
-    let alpine_arch = map_arch(Distro::Alpine, arch);
+    let alpine_arch = Distro::Alpine.arch_name(arch);
     let version_num = resolve_alpine_version(Some(version_str), arch)?;
 
     // Derive the CDN release directory from the version string.

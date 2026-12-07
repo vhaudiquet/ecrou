@@ -73,11 +73,10 @@ pub enum Arch {
 }
 
 impl Arch {
-    /// Get the architecture from a string (any common naming convention)
-    /// Not a FromStr impl: unrecognized names map to Arch::Unknown rather
-    /// than an error, by design.
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Self {
+    /// Get the architecture from a string (any common naming convention).
+    /// Unrecognized names map to [`Arch::Unknown`], so this is a lenient
+    /// mapping rather than a parse: `FromStr` would promise an error.
+    pub fn from_name(s: &str) -> Self {
         match s {
             "amd64" | "x86_64" | "x64" => Arch::Amd64,
             "arm64" | "aarch64" | "arm64v8" => Arch::Arm64,
@@ -142,12 +141,12 @@ pub fn get_host_arch() -> Arch {
         panic!("uname(2) failed: {}", std::io::Error::last_os_error());
     }
     let machine = unsafe { std::ffi::CStr::from_ptr(utsname.machine.as_ptr()) };
-    Arch::from_str(machine.to_string_lossy().as_ref())
+    Arch::from_name(machine.to_string_lossy().as_ref())
 }
 
 /// Map ecrou architecture names to distro-specific names
 pub fn map_arch_for_distro(distro: &str, arch: &str) -> String {
-    let arch_enum = Arch::from_str(arch);
+    let arch_enum = Arch::from_name(arch);
     match distro.to_lowercase().as_str() {
         "ubuntu" => arch_enum.debian_name().to_string(),
         "alpine" => arch_enum.alpine_name().to_string(),
@@ -157,7 +156,7 @@ pub fn map_arch_for_distro(distro: &str, arch: &str) -> String {
 
 /// Map architecture to OCI registry standard names
 pub fn map_oci_arch(arch: &str) -> String {
-    Arch::from_str(arch).oci_name().to_string()
+    Arch::from_name(arch).oci_name().to_string()
 }
 
 // ============================================================================
@@ -283,17 +282,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_arch_from_str() {
-        assert_eq!(Arch::from_str("amd64"), Arch::Amd64);
-        assert_eq!(Arch::from_str("x86_64"), Arch::Amd64);
-        assert_eq!(Arch::from_str("arm64"), Arch::Arm64);
-        assert_eq!(Arch::from_str("aarch64"), Arch::Arm64);
-        assert_eq!(Arch::from_str("armhf"), Arch::Armhf);
-        assert_eq!(Arch::from_str("armv7"), Arch::Armhf);
-        assert_eq!(Arch::from_str("riscv64"), Arch::Riscv64);
-        assert_eq!(Arch::from_str("ppc64el"), Arch::Ppc64el);
-        assert_eq!(Arch::from_str("ppc64le"), Arch::Ppc64el);
-        assert_eq!(Arch::from_str("s390x"), Arch::S390x);
+    fn test_arch_from_name() {
+        assert_eq!(Arch::from_name("amd64"), Arch::Amd64);
+        assert_eq!(Arch::from_name("x86_64"), Arch::Amd64);
+        assert_eq!(Arch::from_name("arm64"), Arch::Arm64);
+        assert_eq!(Arch::from_name("aarch64"), Arch::Arm64);
+        assert_eq!(Arch::from_name("armhf"), Arch::Armhf);
+        assert_eq!(Arch::from_name("armv7"), Arch::Armhf);
+        assert_eq!(Arch::from_name("riscv64"), Arch::Riscv64);
+        assert_eq!(Arch::from_name("ppc64el"), Arch::Ppc64el);
+        assert_eq!(Arch::from_name("ppc64le"), Arch::Ppc64el);
+        assert_eq!(Arch::from_name("s390x"), Arch::S390x);
     }
 
     #[test]

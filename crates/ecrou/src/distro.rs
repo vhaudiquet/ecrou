@@ -54,20 +54,20 @@ impl Distro {
             _ => Err(anyhow!("Unknown distribution: {}", name).into()),
         }
     }
-}
 
-/// Map architecture to OCI standard names
-pub fn map_oci_arch(arch: &str) -> String {
-    crate::utils::map_oci_arch(arch)
-}
+    /// The name used in URLs and cache entries.
+    pub fn name(self) -> &'static str {
+        match self {
+            Distro::Ubuntu => "ubuntu",
+            Distro::Alpine => "alpine",
+        }
+    }
 
-/// Map ecrou architecture names to distro-specific names
-pub fn map_arch(distro: Distro, arch: &str) -> String {
-    let distro_name = match distro {
-        Distro::Ubuntu => "ubuntu",
-        Distro::Alpine => "alpine",
-    };
-    crate::utils::map_arch_for_distro(distro_name, arch)
+    /// The distro's own spelling of `arch` (Alpine's `aarch64` where the
+    /// OCI registry says `arm64`).
+    pub fn arch_name(self, arch: &str) -> String {
+        crate::utils::map_arch_for_distro(self.name(), arch)
+    }
 }
 
 /// The concrete artifact behind a distro tarball reference: where to

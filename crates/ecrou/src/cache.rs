@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context};
 
-use crate::distro::{map_arch, Distro, ImageSource};
+use crate::distro::ImageSource;
 use crate::download::digest_sidecar;
 use crate::progress::Progress;
 use crate::registry::fetch_oci_digest;
@@ -228,11 +228,7 @@ fn drop_loopback_nameservers(config: &str) -> String {
 fn generate_cache_filename(source: &ImageSource, arch: &str) -> String {
     match source {
         ImageSource::DirectTarball { distro, version } => {
-            let distro_name = match distro {
-                Distro::Ubuntu => "ubuntu",
-                Distro::Alpine => "alpine",
-            };
-            let distro_arch = map_arch(*distro, arch);
+            let distro_arch = distro.arch_name(arch);
             // Pure naming: no URL resolution, no network, ever — a
             // path derivation is a string shape, not an I/O decision.
             // The version here is whatever the caller carries
@@ -242,7 +238,7 @@ fn generate_cache_filename(source: &ImageSource, arch: &str) -> String {
             // this line together.
             format!(
                 "{}-{}-{}.tar.gz",
-                distro_name,
+                distro.name(),
                 version.as_deref().unwrap_or("latest"),
                 distro_arch,
             )
@@ -289,6 +285,7 @@ fn generate_cache_filename(source: &ImageSource, arch: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::distro::Distro;
 
     #[test]
     fn loopback_nameservers_dropped() {

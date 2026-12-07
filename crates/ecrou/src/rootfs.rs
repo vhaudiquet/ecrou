@@ -31,8 +31,7 @@ use anyhow::{anyhow, Context};
 
 use crate::cache::{entry_moved, EntryLock, RootfsCache};
 use crate::distro::{
-    map_arch, offline_resolved_version, parse_image_ref, resolve_distro_version, Distro,
-    ImageSource,
+    offline_resolved_version, parse_image_ref, resolve_distro_version, Distro, ImageSource,
 };
 use crate::download::download_image;
 use crate::error::Error;
@@ -126,13 +125,9 @@ fn newest_cached_version(
     arch: &str,
     alias: &str,
 ) -> Option<String> {
-    let distro_name = match distro {
-        Distro::Ubuntu => "ubuntu",
-        Distro::Alpine => "alpine",
-    };
     let series = alias.matches('.').count() == 1;
-    let prefix = format!("{distro_name}-");
-    let suffix = format!("-{}.tar.gz", map_arch(*distro, arch));
+    let prefix = format!("{}-", distro.name());
+    let suffix = format!("-{}.tar.gz", distro.arch_name(arch));
     let mut best: Option<(Vec<u64>, String)> = None;
     for entry in std::fs::read_dir(cache_dir).ok()?.flatten() {
         let name = entry.file_name();

@@ -4,7 +4,6 @@
 
 use super::fetch::fetch_text;
 use super::fetch::parse_sums;
-use super::map_arch;
 use super::Artifact;
 use super::Distro;
 use anyhow::anyhow;
@@ -29,7 +28,7 @@ pub(super) fn ubuntu_artifact(version: Option<&str>, arch: &str) -> anyhow::Resu
             "Ubuntu reference {number:?} is not a release: resolve the alias before downloading"
         ));
     }
-    let arch = map_arch(Distro::Ubuntu, arch);
+    let arch = Distro::Ubuntu.arch_name(arch);
     // One directory per series, point releases included: `24.04.3`
     // lives in `24.04`'s directory, which the index names.
     let dir = format!(
