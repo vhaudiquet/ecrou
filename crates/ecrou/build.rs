@@ -15,7 +15,7 @@ use std::process::Command;
 fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let helper = out_dir.join("ecrou-control");
-    let source = PathBuf::from("src/control_agent.c");
+    let source = PathBuf::from("src/agent/control_agent.c");
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-env-changed=CC");
 

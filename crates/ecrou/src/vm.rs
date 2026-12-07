@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, Context};
 
+use crate::agent;
 use crate::cache::RootfsCache;
 use crate::control;
 use crate::guest::{self, GuestShare};
@@ -140,7 +141,7 @@ fn validate_control(options: &RunOptions) -> Result<()> {
             "each control request carries its own cwd; drop --workdir"
         )));
     }
-    if !control::agent_available() {
+    if !agent::agent_available() {
         return Err(Error::Other(anyhow!(
             "this build carries no guest control helper; control channels need a native Linux build"
         )));
@@ -294,7 +295,7 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     std::fs::write(&init_path, script)
         .with_context(|| format!("writing {}", init_path.display()))?;
     let control_agent = if control_path.is_some() {
-        Some(control::stage_agent(&state).map_err(|err| Error::Other(err.into()))?)
+        Some(agent::stage_agent(&state).map_err(|err| Error::Other(err.into()))?)
     } else {
         None
     };
@@ -731,7 +732,7 @@ mod tests {
             control: Some(std::path::PathBuf::from("/tmp/ecrou.sock")),
             ..RunOptions::default()
         };
-        assert!(validate_control(&base).is_ok() || !control::agent_available());
+        assert!(validate_control(&base).is_ok() || !agent::agent_available());
 
         let with_command = RunOptions {
             command: vec!["/bin/sh".to_string(), "-c".to_string(), "true".to_string()],

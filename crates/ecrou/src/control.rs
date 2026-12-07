@@ -40,7 +40,7 @@
 //! u32 timeout_ms
 //! ```
 //!
-//! The guest-side half is `control_agent.c`; the two change together.
+//! The guest-side half is `agent/control_agent.c`; the two change together.
 //! [`prepare_socket_path`] enforces the host-side path contract: the
 //! parent owns the directory, a stale socket from an earlier run is
 //! removed, and anything else at the path is refused rather than
@@ -534,30 +534,10 @@ pub fn remove_socket(path: &Path) {
     }
 }
 
-/// The helper executable, embedded by `build.rs`. Empty when this build
-/// cannot produce a Linux guest binary (macOS hosts, cross builds);
-/// control mode refuses those instead of provisioning an unexecutable
-/// file.
-const AGENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ecrou-control"));
-
-/// Whether the embedded guest helper was built for this target.
-pub fn agent_available() -> bool {
-    !AGENT.is_empty()
-}
-
-/// Write the helper into the run's scratch directory, returning its
-/// host path for provisioning.
-pub(crate) fn stage_agent(dir: &Path) -> io::Result<std::path::PathBuf> {
-    if !agent_available() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "this build carries no guest control helper; control channels need a native Linux build",
-        ));
-    }
-    let path = dir.join("ecrou-control");
-    std::fs::write(&path, AGENT)?;
-    Ok(path)
-}
+/// Re-exported from [`crate::agent`], where the helper and its artifact
+/// live. Downstream code reaches it through this module, so the move
+/// keeps the public path.
+pub use crate::agent::agent_available;
 
 #[cfg(test)]
 mod tests {
@@ -747,21 +727,6 @@ mod tests {
         let long = dir.path().join("x".repeat(120));
         let err = prepare_socket_path(&long).unwrap_err();
         assert!(err.to_string().contains("108"), "{err}");
-    }
-
-    #[test]
-    fn the_helper_is_staged_only_when_this_build_has_one() {
-        let dir = tempfile::tempdir().unwrap();
-        match stage_agent(dir.path()) {
-            Ok(path) => {
-                assert_eq!(std::fs::read(&path).unwrap(), AGENT);
-                assert!(!AGENT.is_empty());
-            }
-            Err(err) => {
-                assert!(!agent_available());
-                assert!(err.to_string().contains("helper"), "{err}");
-            }
-        }
     }
 
     #[test]

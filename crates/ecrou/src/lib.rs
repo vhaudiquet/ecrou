@@ -33,6 +33,7 @@
 //! embeds the library exactly the way the CLI does - a [`RootfsCache`]
 //! to prepare a rootfs, then [`run`] to boot it.
 
+mod agent;
 pub mod cache;
 pub mod control;
 pub mod distro;

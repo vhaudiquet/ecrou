@@ -34,6 +34,8 @@ Rules:
   - `supervise` - machine process fork and wait (`crates/ecrou/src/supervise.rs`)
   - `krun` - the libkrun FFI (`crates/ecrou/src/krun.rs`)
   - `guest` - the guest init script (`crates/ecrou/src/guest.rs`)
+  - `agent` - the guest control helper and its embedded artifact
+    (`crates/ecrou/src/agent/`)
   - `rootfs` - cache-aware preparation and persistence
     (`crates/ecrou/src/rootfs.rs`)
   - `cache` - the rootfs entry store: naming, locking, freshness,
