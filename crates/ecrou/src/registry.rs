@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::download::http_client;
 use crate::download::{digest_sidecar, DownloadHasher};
-use crate::progress::{Progress, Unit};
+use crate::progress::{operation, Progress, Unit};
 use crate::{Error, Result};
 
 /// Fetch the current manifest digest for an OCI tag without downloading any
@@ -486,15 +486,20 @@ fn download_blob_with_auth(
 
     let total_size = response.content_length().unwrap_or(0);
 
-    progress.begin(label, Unit::Bytes, (total_size > 0).then_some(total_size));
+    // The handle ends the operation when it drops: the blob stream
+    // returning, failing or panicking all finish it exactly once.
+    let _operation = operation(
+        progress,
+        label,
+        Unit::Bytes,
+        (total_size > 0).then_some(total_size),
+    );
     stream_blob(&mut response, dest, url, expected_digest, progress)
 }
 
 /// Stream one blob into `dest` and verify it against `expected_digest`.
-/// The progress operation begun by the caller ends here on every path,
-/// success or not: a sink is told finish() exactly once per begin(), so
-/// a failed layer leaves no bar hanging and no implicit open operation
-/// behind it.
+/// Reports its bytes to the caller's progress operation; ending that
+/// operation is the caller's handle's job.
 fn stream_blob(
     body: &mut impl Read,
     dest: &Path,
@@ -531,7 +536,6 @@ fn stream_blob(
         })
     })();
 
-    progress.finish();
     result
 }
 
@@ -655,27 +659,28 @@ mod tests {
 
     #[test]
     fn a_failed_blob_download_still_finishes_its_progress() {
-        use crate::progress::Progress;
-
         let dir = tempfile::tempdir().unwrap();
         let sink = RecordingSink::default();
-        sink.begin("layer", crate::progress::Unit::Bytes, Some(5));
         // The body is "hello"; a digest of zeros cannot match it, so the
-        // download fails after begin() and before finish() would run.
+        // download fails inside the operation.
         let mut body: &[u8] = b"hello";
         let expected = format!("sha256:{}", "0".repeat(64));
-        let err = super::stream_blob(
-            &mut body,
-            &dir.path().join("blob"),
-            "http://example.invalid/blob",
-            &expected,
-            &sink,
-        )
-        .unwrap_err();
-        assert!(
-            format!("{err:#}").contains("failed verification"),
-            "{err:#}"
-        );
+        {
+            let _operation =
+                crate::progress::operation(&sink, "layer", crate::progress::Unit::Bytes, Some(5));
+            let err = super::stream_blob(
+                &mut body,
+                &dir.path().join("blob"),
+                "http://example.invalid/blob",
+                &expected,
+                &sink,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("failed verification"),
+                "{err:#}"
+            );
+        }
         assert_eq!(sink.begins.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(sink.finishes.load(std::sync::atomic::Ordering::SeqCst), 1);
     }

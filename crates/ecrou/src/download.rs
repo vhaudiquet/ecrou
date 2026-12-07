@@ -2,7 +2,7 @@
 //! the shared HTTP client, the digest sidecar, and plain file transfers
 //! into the cache.
 
-use crate::progress::{Progress, Unit};
+use crate::progress::{operation, Progress, Unit};
 use anyhow::{anyhow, Context};
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256, Sha512};
@@ -180,7 +180,10 @@ fn download_file(
         std::fs::create_dir_all(parent).context("Failed to create cache directory")?;
     }
 
-    progress.begin(
+    // The handle ends the operation when it drops, on every path out
+    // of this function - success or not.
+    let _operation = operation(
+        progress,
         "Downloading",
         Unit::Bytes,
         (total_size > 0).then_some(total_size),
@@ -231,11 +234,6 @@ fn download_file(
 
         Ok(())
     })();
-
-    // The operation ended — success or not. A sink is told finish()
-    // exactly once per begin(), so a failed transfer leaves no bar
-    // hanging and no implicit open operation behind it.
-    progress.finish();
 
     if result.is_err() {
         // Best-effort cleanup; ignore errors (file may not exist if creation failed).
