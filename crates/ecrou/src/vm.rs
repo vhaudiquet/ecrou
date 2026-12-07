@@ -254,11 +254,8 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     if let Some(path) = control_path {
         control::prepare_socket_path(path).map_err(|err| Error::Other(err.into()))?;
     }
-    let share_pairs = collect_shares(&state, options, capture_share).map_err(Error::Other)?;
-    let shares = share_pairs
-        .iter()
-        .map(|(_, gs)| gs.clone())
-        .collect::<Vec<_>>();
+    let mounted = collect_shares(&state, options, capture_share).map_err(Error::Other)?;
+    let shares = mounted.iter().map(|m| m.init.clone()).collect::<Vec<_>>();
     // The shell the image ships, probed in the image: with no
     // extracted tree, detection is a lookup in the image, not a file check.
     let shell = crate::image::detect_shell(&image).map_err(Error::Other)?;
@@ -337,8 +334,8 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     // named shares ride virtiofs as before.
     krun.add_disk(ctx, "root", &image, false)?;
     krun.set_root_disk_remount(ctx, "/dev/vda", "ext4")?;
-    for (share, gs) in &share_pairs {
-        krun.add_virtiofs(ctx, &gs.tag, &share.host)?;
+    for m in &mounted {
+        krun.add_virtiofs(ctx, &m.init.tag, &m.share.host)?;
     }
     // Explicit vsock with AF_INET hijacked: the implicit heuristics
     // mode proxies fine for plain HTTP but starves TLS.
@@ -422,17 +419,27 @@ pub fn run_prepared(rootfs: &PreparedRootfs, options: &RunOptions) -> Result<i32
     result
 }
 
+/// A share once tagged: the caller's view and the init's view of the
+/// same mount, kept together so the script and the virtiofs setup read
+/// the same list in the same order.
+#[derive(Debug, Clone, PartialEq)]
+struct MountedShare {
+    /// Host directory, guest path and write policy, as the caller gave
+    /// them.
+    share: Share,
+    /// The virtiofs tag and the mount the init makes of it.
+    init: GuestShare,
+}
+
 /// Validate and tag the shares: the workspace first, then the named
-/// ones, each with a stable virtiofs tag. Returns the vm share (host
-/// path) paired with its guest view (tag, target, ro flag) so the
-/// script and the virtiofs setup stay in the same order. Host paths
-/// must exist, and no share may overlap the scratch rootfs, or the
-/// guest could rewrite its own init.
+/// ones, each with a stable virtiofs tag. Host paths must exist, and no
+/// share may overlap the scratch rootfs, or the guest could rewrite its
+/// own init.
 fn collect_shares(
     rootfs_dir: &std::path::Path,
     options: &RunOptions,
     capture: Option<Share>,
-) -> anyhow::Result<Vec<(Share, GuestShare)>> {
+) -> anyhow::Result<Vec<MountedShare>> {
     let mut all = Vec::new();
     if let Some(ws) = &options.workspace {
         all.push(ws.clone());
@@ -464,14 +471,14 @@ fn collect_shares(
         if i < caller_count {
             reject_reserved_namespace(&share.guest)?;
         }
-        out.push((
-            share.clone(),
-            GuestShare {
+        out.push(MountedShare {
+            share: share.clone(),
+            init: GuestShare {
                 tag: format!("ecrou{i}"),
                 target: share.guest.clone(),
                 read_only: share.read_only,
             },
-        ));
+        });
     }
     Ok(out)
 }
@@ -649,9 +656,9 @@ mod tests {
             read_only: false,
         };
         std::fs::create_dir_all(host.path().join("out")).unwrap();
-        let pairs = collect_shares(scratch.path(), &options, Some(capture)).unwrap();
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs[1].1.target, crate::guest::CAPTURE_DIR);
+        let mounted = collect_shares(scratch.path(), &options, Some(capture)).unwrap();
+        assert_eq!(mounted.len(), 2);
+        assert_eq!(mounted[1].init.target, crate::guest::CAPTURE_DIR);
     }
 
     #[test]
