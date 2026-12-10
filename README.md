@@ -24,7 +24,7 @@ instead. The engine rides in `lib/ecrou`, so nothing else needs
 installing (KVM on Linux, Hypervisor.framework on macOS):
 
 ```
-v=0.3.0
+v=0.3.1
 curl -LO "https://github.com/vhaudiquet/ecrou/releases/download/v$v/ecrou-v$v-linux-amd64.tar.gz"
 mkdir -p ~/.local
 tar -C ~/.local -xzf "ecrou-v$v-linux-amd64.tar.gz" --strip-components=1

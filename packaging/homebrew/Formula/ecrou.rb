@@ -6,7 +6,7 @@ class Ecrou < Formula
   desc "a small microVM runtime based on libkrun"
   homepage "https://github.com/vhaudiquet/ecrou"
   # Placeholder pin: the release workflow rewrites url and sha256 on publish.
-  url "https://github.com/vhaudiquet/ecrou.git", tag: "v0.3.0"
+  url "https://github.com/vhaudiquet/ecrou.git", tag: "v0.3.1"
   license "MIT"
 
   # libkrun's Hypervisor.framework backend is arm64-only upstream.
